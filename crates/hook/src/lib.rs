@@ -180,8 +180,11 @@ fn missing_runtime_symbol(name: &str) -> u64 {
 
 macro_rules! passthrough {
     ($name:expr, ($($sig:tt)*), $($arg:expr),*) => {
+        passthrough!($name, ($($sig)*) -> u64, $($arg),*)
+    };
+    ($name:expr, ($($sig:tt)*) -> $ret:ty, $($arg:expr),*) => {
         {
-            type Real = unsafe extern "C" fn($($sig)*) -> u64;
+            type Real = unsafe extern "C" fn($($sig)*) -> $ret;
             static REAL: ::std::sync::atomic::AtomicPtr<libc::c_void> =
                 ::std::sync::atomic::AtomicPtr::new(::std::ptr::null_mut());
             let name = ::std::ffi::CStr::from_bytes_with_nul(concat!($name, "\0").as_bytes())
@@ -191,7 +194,7 @@ macro_rules! passthrough {
                     let real: Real = unsafe { ::std::mem::transmute(address) };
                     unsafe { real($($arg),*) }
                 }
-                None => crate::missing_runtime_symbol($name),
+                None => crate::missing_runtime_symbol($name) as $ret,
             }
         }
     };
@@ -200,6 +203,7 @@ macro_rules! passthrough {
 mod hook;
 mod host_args;
 mod memory;
+mod memory_acl;
 mod memory_extra;
 mod memory_physical;
 mod ownership;

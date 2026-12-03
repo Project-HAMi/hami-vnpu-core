@@ -2,7 +2,10 @@
 
 use std::cell::Cell;
 
-use limiter::externed_api::{RT_ERROR_MEMORY_ALLOCATION, RT_ERROR_NONE};
+use limiter::externed_api::{
+    RT_ERROR_MEMORY_ALLOCATION, RT_ERROR_NONE, rtGetDevice, rtGetDevicePhyIdByIndex,
+};
+use limiter::worker::{AllocationKind, SchedulerClient};
 
 const MAX_NATIVE_DEPTH: usize = 32;
 
@@ -100,6 +103,42 @@ pub(crate) fn allocate_virtual(
     legacy_malloc: bool,
     native: impl FnOnce() -> u64,
 ) -> u64 {
+    allocate(
+        output,
+        size,
+        AllocationKind::Virtual,
+        legacy_malloc,
+        crate::npu_limiter,
+        native,
+    )
+}
+
+pub(crate) fn allocate_on_device(
+    output: u64,
+    size: u64,
+    device: i32,
+    kind: AllocationKind,
+    legacy_malloc: bool,
+    native: impl FnOnce() -> u64,
+) -> u64 {
+    allocate(
+        output,
+        size,
+        kind,
+        legacy_malloc,
+        || crate::npu_limiter_for_device(device),
+        native,
+    )
+}
+
+fn allocate(
+    output: u64,
+    size: u64,
+    kind: AllocationKind,
+    legacy_malloc: bool,
+    get_client: impl FnOnce() -> &'static SchedulerClient,
+    native: impl FnOnce() -> u64,
+) -> u64 {
     let current = state();
     if current.initializing || current.outputs[..current.depth].contains(&output) {
         // Cached/configured allocators may delegate to another exported entry
@@ -116,7 +155,7 @@ pub(crate) fn allocate_virtual(
         // Runtime resources created while initializing this client can reenter
         // an allocation hook; do not recursively enter its OnceLock.
         let _initializing = Initializing::enter();
-        crate::npu_limiter()
+        get_client()
     };
     if !client.is_hbm_limited() {
         return invoke(output, native);
@@ -128,14 +167,110 @@ pub(crate) fn allocate_virtual(
     if result == RT_ERROR_NONE {
         // The successful runtime allocation published its pointer at output.
         let pointer = unsafe { std::ptr::read_unaligned(output as *const u64) };
-        client.post_alloc_hbm(pointer, size, result);
+        client.post_alloc_hbm_kind(pointer, size, result, kind);
     } else {
-        client.post_alloc_hbm(0, size, result);
+        client.post_alloc_hbm_kind(0, size, result, kind);
         if legacy_malloc {
             // Preserve rtMalloc's existing error translation only after its
             // own quota reservation. Native aliases and unlimited calls return
             // above, so their native errors remain untouched.
             return RT_ERROR_MEMORY_ALLOCATION;
+        }
+    }
+    result
+}
+
+#[repr(C)]
+struct MallocAttribute {
+    kind: u32,
+    value: [u32; 2],
+}
+
+#[repr(C)]
+struct MallocConfig {
+    attrs: *const MallocAttribute,
+    count: usize,
+}
+
+const _: () = {
+    assert!(std::mem::size_of::<MallocAttribute>() == 12);
+    assert!(std::mem::offset_of!(MallocAttribute, value) == 4);
+    assert!(std::mem::size_of::<MallocConfig>() == 16);
+};
+
+pub(crate) fn valid_device(logical: i32) -> Option<i32> {
+    let mut physical = 0;
+    (logical >= 0 && unsafe { rtGetDevicePhyIdByIndex(logical as u32, &mut physical) } == 0)
+        .then_some(logical)
+}
+
+pub(crate) fn current_device() -> Option<i32> {
+    let mut logical = -1;
+    if unsafe { rtGetDevice(&mut logical) } != 0 {
+        return None;
+    }
+    valid_device(logical)
+}
+
+/// The caller must provide a valid ACL or RTS allocation config when non-null.
+pub(crate) unsafe fn configured_device(cfg: u64) -> Result<Option<i32>, ()> {
+    if cfg == 0 {
+        return Ok(None);
+    }
+    let config = unsafe { std::ptr::read_unaligned(cfg as *const MallocConfig) };
+    if config.attrs.is_null() && config.count != 0 {
+        return Err(());
+    }
+    const MEM_ATTR_DEVICE_ID: u32 = 2;
+    let mut device = None;
+    for index in 0..config.count {
+        let attr = unsafe { config.attrs.add(index) };
+        let kind = unsafe { std::ptr::addr_of!((*attr).kind).read_unaligned() };
+        if kind == MEM_ATTR_DEVICE_ID {
+            device = Some(unsafe {
+                std::ptr::addr_of!((*attr).value)
+                    .cast::<u32>()
+                    .read_unaligned()
+            });
+        }
+    }
+    device
+        .map(|value| i32::try_from(value).ok().and_then(valid_device).ok_or(()))
+        .transpose()
+}
+
+/// On native success, both non-null outputs must be writable for a byte count.
+pub(crate) unsafe fn query_hbm(
+    free: *mut usize,
+    total: *mut usize,
+    native: impl FnOnce() -> u64,
+) -> u64 {
+    let configured = limiter::config::vnpu_configuration_requested();
+    if configured {
+        limiter::config::validate_requested_limits()
+            .unwrap_or_else(|error| crate::spatial::fatal(&error));
+        let _ = crate::spatial::enabled();
+    }
+    let result = native();
+    if result != RT_ERROR_NONE
+        || !configured
+        || free.is_null()
+        || total.is_null()
+        || state().initializing
+    {
+        return result;
+    }
+    let mut logical = -1;
+    if unsafe { rtGetDevice(&mut logical) } == 0 && logical >= 0 {
+        let _initializing = Initializing::enter();
+        let client = crate::npu_limiter_for_device(logical);
+        if client.is_hbm_limited() {
+            let (mut quota_free, mut quota_total) = (0, 0);
+            unsafe {
+                client.get_hbm_info(&mut quota_free, &mut quota_total);
+                *free = (*free).min(quota_free);
+                *total = (*total).min(quota_total);
+            }
         }
     }
     result
@@ -200,10 +335,9 @@ impl Drop for LifetimeCall {
 
 pub(crate) fn free_with_accounting(
     handle: u64,
-    kind: limiter::worker::AllocationKind,
+    kind: AllocationKind,
     native: impl FnOnce() -> u64,
 ) -> u64 {
-    use limiter::worker::AllocationKind;
     let key = (
         if kind == AllocationKind::Virtual {
             0
