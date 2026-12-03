@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Verify native memory-query semantics through the actual Linux preload library.
+"""Verify native memory queries and allocation accounting through Linux preloading.
 
 CANN and per-card accounting state are controlled fixtures; no NPU is required.
 """
@@ -72,9 +72,17 @@ def main():
         case("unconfigured", 1, 6144 * mib, 8192 * mib, configured=False, device_queries=0)
         case("no-current-device", 1, 6144 * mib, 8192 * mib, settings={"FAKE_NO_DEVICE": "1"})
         case("spatial-cold-query", 1, 2944 * mib, 4096 * mib, settings={"NPU_SCHED_POLICY": "spatial"})
+        case("acl-aggregate-quota", 1, 2944 * mib, 4096 * mib, settings={"FAKE_ACL_QUERY": "1"})
+        case("acl-native-query-error", 99, 333, 444, result=107001, device_queries=0,
+             settings={"FAKE_ACL_QUERY": "1"})
+        case("acl-no-current-device", 1, 6144 * mib, 8192 * mib,
+             settings={"FAKE_ACL_QUERY": "1", "FAKE_NO_DEVICE": "1"})
+        case("acl-unconfigured-query", 1, 6144 * mib, 8192 * mib, configured=False, device_queries=0,
+             settings={"FAKE_ACL_QUERY": "1"})
+        case("acl-allocation-ledger", 1, 0, 0, settings={"FAKE_TEST_ALLOCATIONS": "1", "FAKE_USED_MB": "0"})
         if failures:
-            raise AssertionError(f"{len(failures)}/{count} memory-query cases failed: {failures}")
-        print(f"PASS: {count} native memory-query cases; fake runtime, no NPU validation")
+            raise AssertionError(f"{len(failures)}/{count} memory cases failed: {failures}")
+        print(f"PASS: {count} native memory cases; fake runtime, no NPU validation")
 
 
 if __name__ == "__main__":
