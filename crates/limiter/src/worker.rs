@@ -22,6 +22,9 @@ use crate::shmem::{
 /// giving up. Requested limits fail closed rather than accepting stale shared
 /// state or falling back to an unregulated stub.
 const SHMEM_WAIT_TIMEOUT_SECS: u64 = 10;
+const LEASE_POLL_US: u64 = 200_000;
+const LEASE_RECOVERY_GRACE: Duration = Duration::from_secs(5);
+const ACTIVE_PHASE_POLL_US: u64 = 200;
 
 /// Atomically subtract `v` from `a`, saturating at 0 (never wraps to ~2^64 on an
 /// accounting slip). Returns true if it hit the floor, so the caller can heal.
@@ -370,6 +373,25 @@ struct ContextTiming {
     my_slot_idx: usize,
     lock: RwLock<InnerLock>,
     retired: AtomicBool,
+    in_flight_launches: AtomicU64,
+}
+
+/// Keeps an admitted submission visible until the native launch returns.
+/// No timing lock is held across the application's native call.
+#[must_use]
+pub struct LaunchAdmission(Arc<ContextTiming>);
+
+impl LaunchAdmission {
+    fn new(timing: &Arc<ContextTiming>) -> Self {
+        timing.in_flight_launches.fetch_add(1, Ordering::Relaxed);
+        Self(timing.clone())
+    }
+}
+
+impl Drop for LaunchAdmission {
+    fn drop(&mut self) {
+        self.0.in_flight_launches.fetch_sub(1, Ordering::Release);
+    }
 }
 
 struct SchedulerClientInner {
@@ -534,6 +556,7 @@ impl SchedulerClient {
                     my_slot_idx,
                     lock: RwLock::new(Self::create_inner_lock()),
                     retired: AtomicBool::new(false),
+                    in_flight_launches: AtomicU64::new(0),
                 })
             })
             .clone()
@@ -704,7 +727,10 @@ impl SchedulerClient {
         };
         // A state change after a successful reservation may conservatively
         // retire that old ticket. Never refund into a potentially newer batch.
-        current_batch() && remaining.try_acquire(snapshot, batch) && current_batch()
+        current_batch()
+            && remaining.try_acquire(snapshot, batch)
+            && self.admission_manager_is_live()
+            && current_batch()
     }
 
     /// Same stream, already active batch: reserve one ticket using this context's
@@ -715,11 +741,16 @@ impl SchedulerClient {
     fn try_same_stream_token(&self, user_stream: u64) -> bool {
         let timing = self.context_timing(Self::current_context());
         self.try_context_stream_token(&timing, user_stream)
+            .is_some()
     }
 
-    fn try_context_stream_token(&self, timing: &ContextTiming, user_stream: u64) -> bool {
+    fn try_context_stream_token(
+        &self,
+        timing: &Arc<ContextTiming>,
+        user_stream: u64,
+    ) -> Option<LaunchAdmission> {
         if timing.retired.load(Ordering::Acquire) {
-            return false;
+            return None;
         }
         if let Ok(lock) = timing.lock.try_read() {
             let state = self.inner.shmem.state.load(Ordering::Acquire);
@@ -731,34 +762,55 @@ impl SchedulerClient {
                 && self.try_consume_one_token(batch)
             {
                 lock.admitted_tokens.fetch_add(1, Ordering::Relaxed);
-                return true;
+                return Some(LaunchAdmission::new(timing));
             }
         }
-        false
+        None
     }
 
-    /// The Main Entry Point
     pub fn wait_for_token(&self, user_stream: u64) {
+        drop(self.admit_launch(user_stream));
+    }
+
+    /// Reserve compute admission and keep it visible during native submission.
+    pub fn admit_launch(&self, user_stream: u64) -> Option<LaunchAdmission> {
         if self.inner.is_stub || !self.inner.sched_policy.is_time_sliced() {
-            return;
+            return None;
         }
 
         let timing = self.context_timing(Self::current_context());
-        if self.try_context_stream_token(&timing, user_stream) {
-            return;
+        if let Some(admission) = self.try_context_stream_token(&timing, user_stream) {
+            return Some(admission);
         }
 
         let wait_start = Instant::now();
         // No event or active-worker accounting for successful IDLE overdraft admissions.
         if self.try_idle_overdraft(false) {
-            return;
+            return None;
         }
 
         // The shared guard is dropped before acquiring the writer lock.
         // Batch initialization, stream changes and measurement remain exclusive.
         let mut lock = timing.lock.write().unwrap();
+        let mut next_lease_check = wait_start + Duration::from_micros(LEASE_POLL_US);
+        let mut lease_lost_at = None;
 
         loop {
+            let now = Instant::now();
+            if now >= next_lease_check {
+                next_lease_check = now + Duration::from_micros(LEASE_POLL_US);
+                if self.admission_manager_is_live() {
+                    lease_lost_at = None;
+                } else if now.duration_since(*lease_lost_at.get_or_insert(now))
+                    >= LEASE_RECOVERY_GRACE
+                {
+                    eprintln!(
+                        "[hami-vnpu-core] device {} manager did not recover during compute admission",
+                        self.inner.physical_id
+                    );
+                    unsafe { libc::_exit(78) }
+                }
+            }
             assert!(
                 !timing.retired.load(Ordering::Acquire),
                 "submission uses a destroyed context"
@@ -779,11 +831,15 @@ impl SchedulerClient {
                 STATE_RUNNING => {
                     let tokens = self.inner.shmem.tokens_remaining.remaining();
 
-                    if tokens == 0 {
-                        // Release lock while yielding to allow other threads to enter
-                        drop(lock); // UNLOCK
-                        thread::yield_now();
-                        lock = timing.lock.write().unwrap(); // RELOCK
+                    if tokens == 0 || !self.admission_manager_is_live() {
+                        // Sleeping releases the writer so peers can enter measurement.
+                        drop(lock);
+                        futex::wait_timeout(
+                            &self.inner.shmem.state,
+                            STATE_RUNNING,
+                            ACTIVE_PHASE_POLL_US,
+                        );
+                        lock = timing.lock.write().unwrap();
                         continue;
                     }
 
@@ -828,13 +884,17 @@ impl SchedulerClient {
                                 .store(now_us, Ordering::Relaxed);
 
                             // GPU Start Event (Internal Stream)
-                            lock.measurement_valid = check_rts!(unsafe {
-                                rtEventRecord(lock.start_event, lock.internal_stream)
-                            }) == 0;
+                            // A native call from a timed-out previous batch can
+                            // overlap this one. Exclude that interval from the average.
+                            lock.measurement_valid =
+                                timing.in_flight_launches.load(Ordering::Acquire) == 0
+                                    && check_rts!(unsafe {
+                                        rtEventRecord(lock.start_event, lock.internal_stream)
+                                    }) == 0;
                         }
 
                         lock.admitted_tokens.fetch_add(1, Ordering::Relaxed);
-                        return; // -> Kernel Launch
+                        return Some(LaunchAdmission::new(&timing));
                     }
                 }
 
@@ -843,6 +903,18 @@ impl SchedulerClient {
                 // ---------------------------------------------------------
                 STATE_MEASURING => {
                     if lock.batch_active && global_batch == lock.current_batch_id {
+                        if timing.in_flight_launches.load(Ordering::Acquire) != 0 {
+                            // A tail event here could overtake a launch that the
+                            // hook admitted but CANN has not submitted yet.
+                            drop(lock);
+                            futex::wait_timeout(
+                                &self.inner.shmem.state,
+                                STATE_MEASURING,
+                                ACTIVE_PHASE_POLL_US,
+                            );
+                            lock = timing.lock.write().unwrap();
+                            continue;
+                        }
                         debug!(
                             "[Worker PID:{} Slot:{}] start measuring Batch {} ...",
                             std::process::id(),
@@ -855,7 +927,11 @@ impl SchedulerClient {
                     // Wait for state change
                     drop(lock); // UNLOCK
                     if self.inner.shmem.state.load(Ordering::Acquire) == STATE_MEASURING {
-                        futex::wait(&self.inner.shmem.state, STATE_MEASURING);
+                        futex::wait_timeout(
+                            &self.inner.shmem.state,
+                            STATE_MEASURING,
+                            LEASE_POLL_US,
+                        );
                     }
                     lock = timing.lock.write().unwrap(); // RELOCK
                 }
@@ -869,7 +945,7 @@ impl SchedulerClient {
                     let timed_out = wait_start.elapsed().as_micros()
                         >= shared.overdraft_timeout_us.load(Ordering::Relaxed) as u128;
                     if limit > 0 && self.try_idle_overdraft(timed_out) {
-                        return;
+                        return None;
                     }
                     drop(lock); // UNLOCK
                     if shared.state.load(Ordering::Acquire) == STATE_IDLE {
@@ -883,7 +959,7 @@ impl SchedulerClient {
                                     .max(1),
                             );
                         } else {
-                            futex::wait(&shared.state, STATE_IDLE);
+                            futex::wait_timeout(&shared.state, STATE_IDLE, LEASE_POLL_US);
                         }
                     }
                     lock = timing.lock.write().unwrap(); // RELOCK
@@ -894,15 +970,24 @@ impl SchedulerClient {
         }
     }
 
+    fn admission_manager_is_live(&self) -> bool {
+        let local = self.inner.shmem;
+        let heartbeat = local.manager_heartbeat.load(Ordering::Acquire);
+        local.initialized.load(Ordering::Acquire) == 1
+            && heartbeat_is_fresh(monotonic_time_us(), heartbeat, MANAGER_HEARTBEAT_TIMEOUT_US)
+    }
+
     fn try_idle_overdraft(&self, timed_out: bool) -> bool {
         let shared = self.inner.shmem;
-        shared.overdraft_pool.try_acquire_idle(
-            &shared.state,
-            &shared.batch_id,
-            STATE_IDLE,
-            &shared.overdraft_limit,
-            timed_out,
-        )
+        shared.overdraft_limit.load(Ordering::Relaxed) != 0
+            && self.admission_manager_is_live()
+            && shared.overdraft_pool.try_acquire_idle(
+                &shared.state,
+                &shared.batch_id,
+                STATE_IDLE,
+                &shared.overdraft_limit,
+                timed_out,
+            )
     }
 
     fn measure_and_report_batch(&self, timing: &ContextTiming, lock: &mut InnerLock) {

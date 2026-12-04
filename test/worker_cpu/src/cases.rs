@@ -10,6 +10,8 @@ fn client(tokens: u64, active: bool) -> SchedulerClient {
     assert!(shmem.tokens_remaining.open(42, tokens));
     shmem.active_workers.store(if active {1} else {0}, Ordering::Release);
     shmem.compute_limit.store(50, Ordering::Release);
+    shmem.manager_heartbeat.store(monotonic_time_us(), Ordering::Relaxed);
+    shmem.initialized.store(1, Ordering::Release);
     shmem.reports[0].cpu_start_us.store(if active {100} else {0}, Ordering::Release);
     shmem.reports[0].occupied.store(1, Ordering::Release);
     shmem.reports[0].pid.store(std::process::id() as i32, Ordering::Release);
@@ -22,6 +24,7 @@ fn client(tokens: u64, active: bool) -> SchedulerClient {
                 tracking_event:13, batch_active:active, current_batch_id:if active {42} else {0},
                 last_user_stream:6, admitted_tokens:AtomicU64::new(0), measurement_valid:active }),
             retired: AtomicBool::new(false),
+            in_flight_launches: AtomicU64::new(0),
         }))])),
         hbm_handle_map:Mutex::new(HashMap::new()), is_stub:false, sched_policy:SchedPolicy::Dynamic,
     }) }
@@ -704,6 +707,60 @@ fn fork_return_cannot_refund_the_parents_shared_ledger() {
     ticket.finish(RT_ERROR_NONE);
     client.post_alloc_hbm(0, 20, RT_ERROR_MEMORY_ALLOCATION);
     assert_eq!(shared.procs[0].hbm_used[0].load(Ordering::Acquire), 0);
+}
+
+#[test]
+fn admission_without_a_replacement_manager_exits_instead_of_hanging() {
+    const CHILD: &str = "HAMI_TEST_NO_MANAGER_CHILD";
+    if std::env::var_os(CHILD).is_some() {
+        let c = client(0, false);
+        c.inner.shmem.state.store(STATE_IDLE, Ordering::Release);
+        c.inner.shmem.initialized.store(0, Ordering::Release);
+        c.wait_for_token(6);
+        panic!("unmanaged device admitted a launch");
+    }
+    let output = std::process::Command::new(std::env::current_exe().unwrap())
+        .args(["--exact", "worker::audit::admission_without_a_replacement_manager_exits_instead_of_hanging", "--nocapture"])
+        .env(CHILD, "1")
+        .output().unwrap();
+    assert_eq!(output.status.code(), Some(78));
+    assert!(String::from_utf8_lossy(&output.stderr).contains("did not recover during compute admission"));
+}
+
+#[test]
+fn stale_manager_cannot_authorize_normal_or_overdraft_launches() {
+    let c = client(3, true);
+    let shared = c.inner.shmem;
+    shared.manager_heartbeat.store(0, Ordering::Release);
+    assert!(!c.try_consume_one_token(42));
+    shared.state.store(STATE_IDLE, Ordering::Release);
+    shared.overdraft_limit.store(10, Ordering::Release);
+    let round = shared.overdraft_pool.begin_round().unwrap();
+    assert!(shared.overdraft_pool.open_idle(round));
+    let snapshot = shared.overdraft_pool.snapshot();
+    assert!(!c.try_idle_overdraft(true));
+    assert_eq!(snapshot, shared.overdraft_pool.snapshot());
+    shared.manager_heartbeat.store(monotonic_time_us(), Ordering::Release);
+    assert!(c.try_idle_overdraft(true));
+}
+
+#[test]
+fn measurement_waits_until_admitted_native_submission_returns() {
+    let c = client(1, true);
+    let shared = c.inner.shmem;
+    let native_call = c.admit_launch(6).unwrap();
+    shared.state.store(STATE_MEASURING, Ordering::Release);
+    let (rx, worker) = waiting_thread(c.clone(), 6);
+    assert!(rx.recv_timeout(Duration::from_millis(25)).is_err());
+    assert_eq!(0, shared.reports[0].batch_id.load(Ordering::Acquire));
+    assert!(calls().is_empty(), "the tail event would overtake an admitted launch");
+    drop(native_call);
+    wait_until(|| shared.reports[0].batch_id.load(Ordering::Acquire) == 42);
+    assert!(calls().contains(&Call::Record(13, 6)));
+    crate::wait_observer::REGION.set(shared).unwrap();
+    crate::wait_observer::publish_next_batch();
+    rx.recv_timeout(Duration::from_secs(2)).unwrap();
+    worker.join().unwrap();
 }
 
 #[test]

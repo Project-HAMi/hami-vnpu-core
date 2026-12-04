@@ -12,7 +12,7 @@ pub extern "C" fn rtAicpuKernelLaunchExWithArgs(
     stm: u64,
     flags: u32,
 ) -> u64 {
-    crate::host_args::admit_legacy_launch(stm);
+    let _admission = crate::host_args::admit_legacy_launch(stm);
     passthrough!(
         "rtAicpuKernelLaunchExWithArgs",
         (u32, u64, u32, u64, u64, u64, u32),
@@ -35,7 +35,7 @@ pub extern "C" fn rtAicpuKernelLaunchWithFlag(
     stm: u64,
     flags: u32,
 ) -> u64 {
-    crate::host_args::admit_legacy_launch(stm);
+    let _admission = crate::host_args::admit_legacy_launch(stm);
     passthrough!(
         "rtAicpuKernelLaunchWithFlag",
         (u64, u32, u64, u64, u64, u32),
@@ -58,7 +58,7 @@ pub extern "C" fn rtKernelLaunchWithFlagV2(
     flags: u32,
     cfgInfo: u64,
 ) -> u64 {
-    crate::host_args::admit_legacy_launch(stm);
+    let _admission = crate::host_args::admit_legacy_launch(stm);
     passthrough!(
         "rtKernelLaunchWithFlagV2",
         (u64, u32, u64, u64, u64, u32, u64),
@@ -82,7 +82,7 @@ pub extern "C" fn rtKernelLaunchWithHandleV2(
     stm: u64,
     cfgInfo: u64,
 ) -> u64 {
-    crate::host_args::admit_legacy_launch(stm);
+    let _admission = crate::host_args::admit_legacy_launch(stm);
     passthrough!(
         "rtKernelLaunchWithHandleV2",
         (u64, u64, u32, u64, u64, u64, u64),
@@ -98,7 +98,7 @@ pub extern "C" fn rtKernelLaunchWithHandleV2(
 
 #[unsafe(no_mangle)]
 pub extern "C" fn rtModelExecute(mdl: u64, stm: u64, flag: u32) -> u64 {
-    crate::host_args::admit_legacy_launch(stm);
+    let _admission = crate::host_args::admit_legacy_launch(stm);
     passthrough!("rtModelExecute", (u64, u64, u32), mdl, stm, flag)
 }
 

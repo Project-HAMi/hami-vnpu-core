@@ -59,7 +59,7 @@ fn device_entry(physical: u32) -> &'static DeviceClient {
         .or_insert_with(|| Box::leak(Box::new(DeviceClient::default())))
 }
 
-fn ensure_supervisor(entry: &DeviceClient, physical: u32) {
+fn ensure_supervisor(entry: &'static DeviceClient, physical: u32) {
     if entry
         .supervisor_started
         .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
@@ -76,6 +76,7 @@ fn ensure_supervisor(entry: &DeviceClient, physical: u32) {
             let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
                 limiter::supervisor::run_for_device(physical);
             }));
+            entry.supervisor_started.store(false, Ordering::Release);
         });
     if spawned.is_err() {
         entry.supervisor_started.store(false, Ordering::Release);

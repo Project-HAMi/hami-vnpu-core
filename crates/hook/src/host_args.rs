@@ -33,10 +33,12 @@ impl Drop for HostArgsScope {
 
 /// Keep standalone legacy launches unchanged. A HostArgs implementation may
 /// delegate to one of them, but the outer call has already handled admission.
-pub(crate) fn admit_legacy_launch(stream: u64) {
+pub(crate) fn admit_legacy_launch(stream: u64) -> Option<limiter::worker::LaunchAdmission> {
     let active = HOST_ARGS_PID.with(Cell::get);
     if active == 0 || active != std::process::id() {
-        crate::npu_limiter().wait_for_token(stream);
+        crate::npu_limiter().admit_launch(stream)
+    } else {
+        None
     }
 }
 
@@ -78,7 +80,7 @@ pub unsafe extern "C" fn aclrtLaunchKernelWithHostArgs(
 ) -> i32 {
     let real = real();
     let scope = HostArgsScope::enter();
-    if scope.outermost {
+    let _admission = if scope.outermost {
         let mut capture_status = 0;
         let mut model = 0;
         let result = unsafe {
@@ -92,9 +94,13 @@ pub unsafe extern "C" fn aclrtLaunchKernelWithHostArgs(
         // synchronize an unfinished capture and would also charge it twice.
         // A failed capture query must not disable admission for eager launches.
         if result != 0 || capture_status == 0 {
-            crate::npu_limiter().wait_for_token(stream as u64);
+            crate::npu_limiter().admit_launch(stream as u64)
+        } else {
+            None
         }
-    }
+    } else {
+        None
+    };
     unsafe {
         real(
             func_handle,
