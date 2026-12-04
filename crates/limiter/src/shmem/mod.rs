@@ -9,6 +9,8 @@ pub mod setup;
 // =========================================================================================
 
 pub const MAX_MANAGERS: usize = 64;
+// Protocol 7 stores shared timestamps in CLOCK_MONOTONIC microseconds.
+pub(crate) const REGISTRY_PROTOCOL: u32 = 0x564e_5037;
 
 #[repr(C)]
 pub struct GlobalManagerSlot {
@@ -17,7 +19,7 @@ pub struct GlobalManagerSlot {
     // registry transaction lock. Distinguishes a reused global slot.
     pub generation: AtomicU32,
     pub avg_kernel_time: AtomicU64,
-    pub last_heartbeat: AtomicU64,
+    pub last_heartbeat: AtomicU64, // CLOCK_MONOTONIC microseconds
     pub is_active: AtomicU32,
     pub compute_limit: AtomicU64,
 }
@@ -114,7 +116,7 @@ impl NormalTokens {
 #[derive(Debug)]
 pub struct LocalWorkerReport {
     pub batch_id: AtomicU64,
-    pub cpu_start_us: AtomicU64,
+    pub cpu_start_us: AtomicU64, // CLOCK_MONOTONIC microseconds
     pub duration_us: AtomicU64,
     pub occupied: AtomicU32,
     pub pid: AtomicI32,
@@ -145,6 +147,8 @@ pub struct LocalContainerShmem {
     pub compute_limit: AtomicU64,
 
     pub state: AtomicU32,
+    // Former alignment padding. Nonzero commits this local domain configuration.
+    pub policy_id: AtomicU32,
     pub batch_id: AtomicU64,
 
     pub tokens_remaining: NormalTokens,
@@ -183,6 +187,7 @@ const _: () = {
     assert!(std::mem::size_of::<GlobalRegistry>() == 2848);
     assert!(std::mem::size_of::<LocalContainerShmem>() == 6768);
     assert!(std::mem::size_of::<NormalTokens>() == 8);
+    assert!(std::mem::offset_of!(LocalContainerShmem, policy_id) == 28);
     assert!(std::mem::offset_of!(LocalContainerShmem, tokens_remaining) == 40);
     assert!(std::mem::offset_of!(GlobalManagerSlot, compute_limit) == 32);
     assert!(std::mem::offset_of!(LocalContainerShmem, compute_limit) == 16);
@@ -194,7 +199,7 @@ const _: () = {
     assert!(std::mem::offset_of!(LocalContainerShmem, admitted_tokens) == 6512);
 };
 
-/// Comparable across processes on the same host, unaffected by wall-clock changes.
+/// Comparable across processes in the same Linux time namespace.
 /// Zero means no usable timestamp; callers must reject that timing sample.
 pub fn monotonic_time_us() -> u64 {
     let mut time: libc::timespec = unsafe { std::mem::zeroed() };
@@ -206,6 +211,20 @@ pub fn monotonic_time_us() -> u64 {
         .and_then(|seconds| seconds.checked_mul(1_000_000))
         .and_then(|micros| micros.checked_add(time.tv_nsec as u64 / 1000))
         .unwrap_or(0)
+}
+
+pub(crate) fn heartbeat_is_fresh(now: u64, heartbeat: u64, timeout: u64) -> bool {
+    heartbeat != 0 && now.checked_sub(heartbeat).is_some_and(|age| age <= timeout)
+}
+
+#[cfg(test)]
+#[test]
+fn heartbeat_rejects_missing_future_and_expired_timestamps() {
+    assert!(heartbeat_is_fresh(120, 100, 20));
+    assert!(!heartbeat_is_fresh(121, 100, 20));
+    assert!(!heartbeat_is_fresh(99, 100, 20));
+    assert!(!heartbeat_is_fresh(0, 100, 20));
+    assert!(!heartbeat_is_fresh(10, 0, 20));
 }
 
 #[cfg(test)]

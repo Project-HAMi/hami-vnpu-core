@@ -2,7 +2,7 @@ use crate::registry_lock::{RegistryGuard, RegistryLock};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::thread;
-use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant};
 
 use log::{debug, info, warn};
 
@@ -43,7 +43,7 @@ fn observe_snapshot(
 use crate::config::{ManagerConfig, SchedPolicy};
 use crate::shmem::{
     GlobalRegistry, LocalContainerShmem, MAX_MANAGERS, MAX_WORKERS, STATE_IDLE, STATE_MEASURING,
-    STATE_RUNNING, futex,
+    STATE_RUNNING, futex, heartbeat_is_fresh, monotonic_time_us,
 };
 
 const GLOBAL_WATCHDOG_TIMEOUT_US: u64 = 1_000_000;
@@ -52,7 +52,6 @@ const STALE_MANAGER_US: u64 = 3_000_000;
 // Cap a complete run/rest period without changing ordinary 500us seed budgets.
 const MAX_RUN_US: u64 = 5_000_000;
 const NO_PROGRESS_US: u64 = 5_000;
-pub(crate) const REGISTRY_PROTOCOL: u32 = 0x564e_5036;
 // How long the manager waits in MEASURING for workers to report.
 // Was 50ms, which was too short when kernels take hundreds of ms; make it longer
 // and also extend dynamically in the run loop.
@@ -92,6 +91,18 @@ pub struct ContainerManager {
     stopped: Arc<AtomicBool>,
 }
 
+fn finite_tuning(name: &str, default: f64, invalid: f64) -> f64 {
+    match std::env::var(name) {
+        Ok(raw) => raw
+            .parse::<f64>()
+            .ok()
+            .filter(|value| value.is_finite())
+            .unwrap_or(invalid),
+        Err(std::env::VarError::NotPresent) => default,
+        Err(std::env::VarError::NotUnicode(_)) => invalid,
+    }
+}
+
 impl ContainerManager {
     pub fn new(
         global: &'static GlobalRegistry,
@@ -108,18 +119,8 @@ impl ContainerManager {
             None
         };
 
-        // TODO: Refactor
-        let token_scale = std::env::var("NPU_TOKEN_SCALE")
-            .unwrap_or_else(|_| "100.0".to_string())
-            .parse::<f64>()
-            .unwrap_or(1.0)
-            .max(0.1);
-        // Faster EMA by default.
-        let ema_alpha = std::env::var("NPU_AVG_ALPHA")
-            .unwrap_or_else(|_| "0.7".to_string())
-            .parse::<f64>()
-            .unwrap_or(0.7)
-            .clamp(0.05, 0.95);
+        let token_scale = finite_tuning("NPU_TOKEN_SCALE", 100.0, 1.0).max(0.1);
+        let ema_alpha = finite_tuning("NPU_AVG_ALPHA", 0.7, 0.7).clamp(0.05, 0.95);
         let sched_policy = config.sched_policy;
 
         // default value
@@ -200,11 +201,14 @@ impl ContainerManager {
         pid: i32,
         generation: u32,
     ) -> Option<usize> {
-        let now = get_time_us();
+        let now = monotonic_time_us();
         for (i, slot) in global.slots.iter().enumerate() {
             if slot.is_active.load(Ordering::Acquire) == 0
-                || now.saturating_sub(slot.last_heartbeat.load(Ordering::Acquire))
-                    > STALE_MANAGER_US
+                || !heartbeat_is_fresh(
+                    now,
+                    slot.last_heartbeat.load(Ordering::Acquire),
+                    STALE_MANAGER_US,
+                )
             {
                 slot.pid.store(pid, Ordering::Relaxed);
                 slot.generation.store(generation, Ordering::Relaxed);
@@ -251,8 +255,7 @@ impl ContainerManager {
         if self.stopped.load(Ordering::Acquire) {
             return;
         }
-        // Background collectors are stopped when this lease is replaced. Their
-        // results must be revalidated under the same registry transaction.
+        // Background collectors stop when this lease is replaced.
         self.start_collectors();
         if !self.sched_policy.is_time_sliced() {
             while self.update_heartbeat() {
@@ -280,7 +283,6 @@ impl ContainerManager {
     fn start_collectors(&self) {
         let local = self.local;
         let stopped = self.stopped.clone();
-        let registry = self.registry.clone();
         let pid = self.my_pid;
         let generation = self.generation;
         thread::spawn(move || {
@@ -289,20 +291,19 @@ impl ContainerManager {
                 if stopped.load(Ordering::Acquire) {
                     break;
                 }
-                let Ok(_guard) = registry.lock() else {
-                    break;
-                };
                 if local.manager_pid.load(Ordering::Acquire) != pid
                     || local.manager_generation.load(Ordering::Acquire) != generation
                 {
                     break;
                 }
+                // Process retirement CASes the observed PID lifetime. A lease
+                // change during this scan cannot reclaim a live owner's slot.
+                // Keep procfs I/O outside scheduler transactions.
                 reap_dead_slots(local);
             }
         });
         let local = self.local;
         let stopped = self.stopped.clone();
-        let registry = self.registry.clone();
         let physical_device_id = self.physical_device_id;
         let Some(helper) = crate::dcmi::helper_path().filter(|path| path.is_file()) else {
             warn!(
@@ -335,15 +336,13 @@ impl ContainerManager {
                         continue;
                     }
                 };
-                let Ok(_guard) = registry.lock() else {
-                    break;
-                };
                 if stopped.load(Ordering::Acquire)
                     || local.manager_pid.load(Ordering::Acquire) != pid
                     || local.manager_generation.load(Ordering::Acquire) != generation
                 {
                     break;
                 }
+                // Diagnostic output does not mutate the ledger or scheduler.
                 observe_snapshot(local, physical_device_id, &snapshot);
             }
         });
@@ -365,9 +364,11 @@ impl ContainerManager {
                 let owner = self.global.lock_owner.load(Ordering::Acquire) as usize;
                 let active = owner < MAX_MANAGERS
                     && self.global.slots[owner].is_active.load(Ordering::Acquire) == 1;
-                let stale = get_time_us()
-                    .saturating_sub(self.global.lock_timestamp.load(Ordering::Acquire))
-                    > GLOBAL_WATCHDOG_TIMEOUT_US;
+                let stale = !heartbeat_is_fresh(
+                    monotonic_time_us(),
+                    self.global.lock_timestamp.load(Ordering::Acquire),
+                    GLOBAL_WATCHDOG_TIMEOUT_US,
+                );
                 if !active || stale {
                     if active {
                         self.global.slots[owner]
@@ -403,7 +404,7 @@ impl ContainerManager {
                 .is_active
                 .store(2, Ordering::Release);
         }
-        let now = get_time_us();
+        let now = monotonic_time_us();
         let mut next = MAX_MANAGERS;
         // Slots already form a bounded set: round-robin scanning needs no queue
         // entries that can be duplicated or left behind after manager takeover.
@@ -413,7 +414,11 @@ impl ContainerManager {
             if slot.is_active.load(Ordering::Acquire) == 0 {
                 continue;
             }
-            if now.saturating_sub(slot.last_heartbeat.load(Ordering::Acquire)) > STALE_MANAGER_US {
+            if !heartbeat_is_fresh(
+                now,
+                slot.last_heartbeat.load(Ordering::Acquire),
+                STALE_MANAGER_US,
+            ) {
                 slot.is_active.store(0, Ordering::Release);
             } else if slot.is_active.load(Ordering::Acquire) == 1 {
                 next = index;
@@ -585,7 +590,7 @@ impl ContainerManager {
             let remaining = self.local.tokens_remaining.close();
             // Capture before publishing MEASURING: a worker may enter as soon as
             // it observes that state, before this manager resumes polling.
-            let measurement_start_us = crate::shmem::monotonic_time_us();
+            let measurement_start_us = monotonic_time_us();
             self.local.state.store(STATE_MEASURING, Ordering::Release);
             futex::wake_all(&self.local.state);
             (plan.tokens.saturating_sub(remaining), measurement_start_us)
@@ -713,8 +718,13 @@ impl ContainerManager {
                 let start = slot.cpu_start_us.load(Ordering::Relaxed);
                 let dur = slot.duration_us.load(Ordering::Relaxed);
 
+                if start == 0 {
+                    return (0, 0);
+                }
                 if dur > 0 {
-                    let end = start.saturating_add(dur);
+                    let Some(end) = start.checked_add(dur) else {
+                        return (0, 0);
+                    };
 
                     if start < global_start {
                         global_start = start;
@@ -783,7 +793,7 @@ impl ContainerManager {
             .store(self.current_avg_us, Ordering::Relaxed);
         self.global.slots[my_idx]
             .last_heartbeat
-            .store(get_time_us(), Ordering::Relaxed);
+            .store(monotonic_time_us(), Ordering::Relaxed);
     }
 
     fn schedule_rest_wait(&mut self, rest_wait_us: u64) {
@@ -809,7 +819,7 @@ impl ContainerManager {
     // Only call while holding the registry transaction. A waiting manager must
     // stay locally alive without extending the current global owner's lifetime.
     fn heartbeat_locked(&self) {
-        let now = get_time_us();
+        let now = monotonic_time_us();
         if let Some(my_idx) = self.my_global_idx {
             self.global.slots[my_idx]
                 .last_heartbeat
@@ -855,11 +865,4 @@ impl Drop for ContainerManager {
             futex::wake_all(&self.global.signal_counter);
         }
     }
-}
-
-fn get_time_us() -> u64 {
-    SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .unwrap()
-        .as_micros() as u64
 }

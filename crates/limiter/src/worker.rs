@@ -4,7 +4,7 @@ use std::fs;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, RwLock};
 use std::thread;
-use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant};
 
 use log::{debug, info, warn};
 
@@ -15,6 +15,7 @@ use crate::config::{
 use crate::externed_api::*;
 use crate::shmem::{
     self, LocalContainerShmem, MAX_WORKERS, STATE_IDLE, STATE_MEASURING, STATE_RUNNING, futex,
+    heartbeat_is_fresh, monotonic_time_us,
 };
 
 /// Max time a worker waits for the manager to create + initialize shmem before
@@ -96,7 +97,6 @@ struct InnerLock {
     batch_active: bool,
     current_batch_id: u64,
     last_user_stream: u64,      // To track where to record the tracking_event
-    start_time_us: u64,         // Wall-clock fallback start timestamp
     admitted_tokens: AtomicU64, // Accepted launches in this context and batch
     measurement_valid: bool,
 }
@@ -419,10 +419,16 @@ impl SchedulerClient {
             // Retain a single mapping while waiting for publication. Reopening
             // an existing, not-ready file leaks a mapping on every retry.
             if mapped.is_none() {
-                mapped = shmem::setup::try_open_shmem::<LocalContainerShmem>(shmem_path);
+                match shmem::setup::open_local(shmem_path) {
+                    Ok(local) => mapped = Some(local),
+                    Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+                    Err(error) => {
+                        panic!("[Worker PID:{my_pid}] cannot open local shared memory: {error}")
+                    }
+                }
             }
             if let Some(s) = mapped
-                && Self::shared_manager_ready(s, &config, get_time_us())
+                && Self::shared_manager_ready(s, &config, monotonic_time_us)
             {
                 break s;
             }
@@ -450,7 +456,7 @@ impl SchedulerClient {
     fn shared_manager_ready(
         shared: &LocalContainerShmem,
         config: &ManagerConfig,
-        now_us: u64,
+        now_us: impl FnOnce() -> u64,
     ) -> bool {
         if shared.initialized.load(Ordering::Acquire) != 1 {
             return false;
@@ -471,9 +477,9 @@ impl SchedulerClient {
         };
         generation != 0
             && pid > 0
-            && heartbeat != 0
-            && now_us.saturating_sub(heartbeat) <= MANAGER_HEARTBEAT_TIMEOUT_US
+            && heartbeat_is_fresh(now_us(), heartbeat, MANAGER_HEARTBEAT_TIMEOUT_US)
             && valid_index
+            && shared.policy_id.load(Ordering::Acquire) == config.sched_policy.shared_id()
             && shared.memory_limit.load(Ordering::Acquire)
                 == config.memory_limit_mb * 1024 * 1024
             && shared.compute_limit.load(Ordering::Acquire) == u64::from(config.compute_limit)
@@ -541,11 +547,11 @@ impl SchedulerClient {
                 report.duration_us.store(0, Ordering::Relaxed);
                 shmem.measurement_started_us[timing.my_slot_idx].store(0, Ordering::Relaxed);
             }
-            report.pid.store(0, Ordering::Release);
-            // Preserve a completed report until its manager has consumed this round.
+            // Publish retirement before releasing the PID ownership claim.
             report
                 .occupied
                 .store(if preserve_report { 2 } else { 0 }, Ordering::Release);
+            report.pid.store(0, Ordering::Release);
         }
     }
 
@@ -567,50 +573,35 @@ impl SchedulerClient {
     }
 
     fn register_worker_slot(shmem: &'static LocalContainerShmem, pid: i32) -> usize {
-        // Each context needs its own report, even when the PID is the same.
-        // Claim a free slot or CAS-reclaim a dead process's slot.
+        // Claim the PID first. If this process dies before it publishes
+        // occupied, a successor can still identify and reclaim the claim.
         for (i, slot) in shmem.reports.iter().enumerate() {
-            let slot_pid = slot.pid.load(Ordering::Relaxed);
-            if slot.occupied.load(Ordering::Acquire) == 2
-                && (slot.batch_id.load(Ordering::Acquire) != shmem.batch_id.load(Ordering::Acquire)
-                    || shmem.state.load(Ordering::Acquire) == STATE_IDLE)
-                && slot
-                    .occupied
-                    .compare_exchange(2, 1, Ordering::AcqRel, Ordering::Relaxed)
-                    .is_ok()
+            let owner = slot.pid.load(Ordering::Acquire);
+            if owner != 0 && proc_alive(owner) {
+                continue;
+            }
+            if slot.batch_id.load(Ordering::Acquire) != 0
+                && slot.batch_id.load(Ordering::Relaxed) == shmem.batch_id.load(Ordering::Acquire)
+                && shmem.state.load(Ordering::Acquire) != STATE_IDLE
             {
-                slot.batch_id.store(0, Ordering::Relaxed);
-                slot.duration_us.store(0, Ordering::Relaxed);
-                slot.cpu_start_us.store(0, Ordering::Relaxed);
-                shmem.measurement_started_us[i].store(0, Ordering::Relaxed);
-                slot.pid.store(pid, Ordering::Release);
-                return i;
+                // Preserve a retired or dead context's already completed report.
+                continue;
             }
-            if slot_pid == 0 {
-                if slot
-                    .occupied
-                    .compare_exchange(0, 1, Ordering::SeqCst, Ordering::Relaxed)
-                    .is_ok()
-                {
-                    shmem.measurement_started_us[i].store(0, Ordering::Relaxed);
-                    slot.pid.store(pid, Ordering::Relaxed);
-                    return i;
-                }
-            } else if slot_pid != pid && !proc_alive(slot_pid) {
-                // Try to atomically swap our PID in — only one thread wins
-                if slot
-                    .pid
-                    .compare_exchange(slot_pid, pid, Ordering::SeqCst, Ordering::Relaxed)
-                    .is_ok()
-                {
-                    slot.batch_id.store(0, Ordering::Relaxed);
-                    slot.cpu_start_us.store(0, Ordering::Relaxed);
-                    slot.duration_us.store(0, Ordering::Relaxed);
-                    shmem.measurement_started_us[i].store(0, Ordering::Relaxed);
-                    return i;
-                }
-                // Lost the race — slot_pid already changed, continue searching
+            if slot
+                .pid
+                .compare_exchange(owner, pid, Ordering::AcqRel, Ordering::Relaxed)
+                .is_err()
+            {
+                continue;
             }
+            slot.occupied.store(0, Ordering::Release);
+            slot.batch_id.store(0, Ordering::Relaxed);
+            slot.duration_us.store(0, Ordering::Relaxed);
+            slot.cpu_start_us.store(0, Ordering::Relaxed);
+            shmem.measurement_started_us[i].store(0, Ordering::Relaxed);
+            shmem.admitted_tokens[i].store(0, Ordering::Relaxed);
+            slot.occupied.store(1, Ordering::Release);
+            return i;
         }
 
         panic!(
@@ -672,7 +663,6 @@ impl SchedulerClient {
             batch_active: false,
             current_batch_id: 0,
             last_user_stream: 0,
-            start_time_us: 0,
             admitted_tokens: AtomicU64::new(0),
             measurement_valid: false,
         }
@@ -759,7 +749,6 @@ impl SchedulerClient {
             // Reset Logic (If Manager moved to new batch)
             if lock.batch_active && global_batch != lock.current_batch_id {
                 lock.batch_active = false;
-                lock.start_time_us = 0;
             }
 
             match state {
@@ -812,11 +801,10 @@ impl SchedulerClient {
                                 .fetch_add(1, Ordering::Release);
 
                             // CPU Start Time
-                            let now_us = get_time_us();
+                            let now_us = monotonic_time_us();
                             self.inner.shmem.reports[timing.my_slot_idx]
                                 .cpu_start_us
                                 .store(now_us, Ordering::Relaxed);
-                            lock.start_time_us = now_us;
 
                             // GPU Start Event (Internal Stream)
                             lock.measurement_valid = check_rts!(unsafe {
@@ -900,7 +888,7 @@ impl SchedulerClient {
         // Capture before any SDK call can wait for the device. Completion of the
         // report later publishes this timestamp through its batch_id release-store.
         self.inner.shmem.measurement_started_us[timing.my_slot_idx]
-            .store(shmem::monotonic_time_us(), Ordering::Release);
+            .store(monotonic_time_us(), Ordering::Release);
         let duration_us = self.measured_duration(lock).unwrap_or_else(|| {
             // Missing, multi-stream, capturing or failed timing cannot train
             // the average. Completion still requires a successful device drain.
@@ -928,7 +916,6 @@ impl SchedulerClient {
             .fetch_add(1, Ordering::Release);
 
         lock.batch_active = false;
-        lock.start_time_us = 0;
     }
 
     fn measured_duration(&self, lock: &InnerLock) -> Option<u64> {
@@ -1178,14 +1165,6 @@ pub(crate) fn proc_alive(pid: i32) -> bool {
         }
         Err(error) => error.kind() != std::io::ErrorKind::NotFound, // retain unreadable owners
     }
-}
-
-// Helper
-fn get_time_us() -> u64 {
-    SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .unwrap()
-        .as_micros() as u64
 }
 
 #[cfg(test)]

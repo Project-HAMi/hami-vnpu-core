@@ -9,6 +9,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include <sys/mman.h>
+#include <time.h>
 #include <unistd.h>
 
 typedef int (*launch_fn)(void *, uint32_t, void *, void *, void *, size_t, void *, size_t);
@@ -43,8 +44,12 @@ static unsigned char *domain(const char *base, int physical) {
     atomic_store((_Atomic uint64_t *)(shm + 16), 100); // configured compute limit
     atomic_store((_Atomic int32_t *)(shm + 6200), getppid()); // live manager owner
     atomic_store((_Atomic uint32_t *)(shm + 6204), 1); // published lease generation
-    atomic_store((_Atomic uint64_t *)(shm + 6208), UINT64_MAX); // fresh heartbeat
+    struct timespec now;
+    assert(!clock_gettime(CLOCK_MONOTONIC, &now));
+    atomic_store((_Atomic uint64_t *)(shm + 6208),
+                 (uint64_t)now.tv_sec * 1000000 + now.tv_nsec / 1000); // fresh heartbeat
     atomic_store((_Atomic uint32_t *)(shm + 6220), 1); // initialized
+    atomic_store((_Atomic uint32_t *)(shm + 28), 1); // dynamic policy
     atomic_store((_Atomic uint64_t *)(shm + 32), 1); // batch
     atomic_store((_Atomic uint64_t *)(shm + 40), (UINT64_C(1) << 21) | 10000); // batch-tagged balance
     return shm;
