@@ -14,6 +14,7 @@ fn client(tokens: u64, active: bool) -> SchedulerClient {
     shmem.reports[0].occupied.store(1, Ordering::Release);
     shmem.reports[0].pid.store(std::process::id() as i32, Ordering::Release);
     SchedulerClient { inner: Arc::new(SchedulerClientInner {
+        owner_pid: std::process::id(),
         shmem, my_proc_idx: 0, physical_id: 0,
         contexts: Mutex::new(HashMap::from([(0, Arc::new(ContextTiming {
             my_slot_idx: 0,
@@ -675,6 +676,34 @@ fn dead_worker_claim_before_report_publication_is_reusable() {
     assert_eq!(SchedulerClient::register_worker_slot(shared, std::process::id() as i32), 0);
     assert_eq!(slot.pid.load(Ordering::Acquire), std::process::id() as i32);
     assert_eq!(slot.occupied.load(Ordering::Acquire), 1);
+}
+
+#[test]
+fn fork_return_cannot_refund_the_parents_shared_ledger() {
+    let mut client = client(0, false);
+    let path = std::env::temp_dir().join(format!("vnpu-fork-completion-{}", std::process::id()));
+    let shared = shmem::setup::open_or_create_local(path.to_str().unwrap()).unwrap();
+    std::fs::remove_file(path).unwrap();
+    Arc::get_mut(&mut client.inner).unwrap().shmem = shared;
+    shared.memory_limit.store(100, Ordering::Relaxed);
+    assert_eq!(client.check_memory_quota(30), RT_ERROR_NONE);
+    client.post_alloc_hbm(42, 30, RT_ERROR_NONE);
+    let ticket = client.claim_hbm_free(42, AllocationKind::Virtual).unwrap();
+    assert_eq!(client.check_memory_quota(20), RT_ERROR_NONE);
+    let child = unsafe { libc::fork() };
+    assert!(child >= 0);
+    if child == 0 {
+        ticket.finish(RT_ERROR_NONE);
+        client.post_alloc_hbm(0, 20, RT_ERROR_MEMORY_ALLOCATION);
+        unsafe { libc::_exit(0) }
+    }
+    let mut status = 0;
+    assert_eq!(unsafe { libc::waitpid(child, &mut status, 0) }, child);
+    assert_eq!(status, 0);
+    assert_eq!(shared.procs[0].hbm_used[0].load(Ordering::Acquire), 50);
+    ticket.finish(RT_ERROR_NONE);
+    client.post_alloc_hbm(0, 20, RT_ERROR_MEMORY_ALLOCATION);
+    assert_eq!(shared.procs[0].hbm_used[0].load(Ordering::Acquire), 0);
 }
 
 #[test]

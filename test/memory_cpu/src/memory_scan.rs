@@ -126,6 +126,20 @@ fn memory_query_preserves_pending_reservations_and_128mib_overhead() {
 }
 
 #[test]
+fn retired_pid_lifetime_cannot_keep_quota_after_pid_is_reused() {
+    let c = client(100, 40);
+    let shared = c.inner.shmem;
+    let reused = other(1);
+    set_slot(shared, 1, reused, 60);
+    shared.procs[1].pid.publish(shmem::ProcessOwner::encode(reused, 110));
+    proc_mock::set(&[(reused, Answer::LiveAt(110))]);
+    assert_eq!(100, c.recalculate_usage());
+    proc_mock::set(&[(reused, Answer::LiveAt(111))]);
+    assert_eq!(40, c.recalculate_usage());
+    assert_eq!(0, shared.procs[1].pid.load(Ordering::Acquire));
+}
+
+#[test]
 fn exact_quota_zero_size_failure_and_free_rules_are_unchanged() {
     let c = client(100, 99);
     proc_mock::set(&[(me(), Answer::Unreadable)]);

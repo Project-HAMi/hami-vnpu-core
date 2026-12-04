@@ -14,8 +14,8 @@ use crate::config::{
 };
 use crate::externed_api::*;
 use crate::shmem::{
-    self, LocalContainerShmem, MAX_WORKERS, STATE_IDLE, STATE_MEASURING, STATE_RUNNING, futex,
-    heartbeat_is_fresh, monotonic_time_us,
+    self, LocalContainerShmem, MAX_WORKERS, ProcessOwner, STATE_IDLE, STATE_MEASURING,
+    STATE_RUNNING, futex, heartbeat_is_fresh, monotonic_time_us,
 };
 
 /// Max time a worker waits for the manager to create + initialize shmem before
@@ -58,30 +58,44 @@ fn publish_usage(shmem: &LocalContainerShmem) {
 
 /// Negative PID holds a slot while it is being retired or initialized. If the
 /// owner dies mid-cleanup, a subsequent reaper can claim and finish the cleanup.
-fn retire_slot(slot: &shmem::ProcessSlot, observed_pid: i32) -> bool {
-    let owner = -(std::process::id() as i32);
-    if slot
-        .pid
-        .compare_exchange(observed_pid, owner, Ordering::SeqCst, Ordering::SeqCst)
-        .is_err()
-    {
+fn retire_slot(slot: &shmem::ProcessSlot, previous: u64, cleaner: u64) -> bool {
+    let claim = ProcessOwner::encode(
+        -ProcessOwner::pid(cleaner),
+        ProcessOwner::start_ticks(cleaner),
+    );
+    if !slot.pid.replace(previous, claim) {
         return false;
     }
     for used in &slot.hbm_used {
         used.store(0, Ordering::SeqCst);
     }
     slot.is_active.store(0, Ordering::Release);
-    slot.pid.store(0, Ordering::SeqCst);
+    slot.pid.publish(0);
     true
 }
 
 /// Retire exited owners, including abandoned negative-PID cleanup claims.
 /// The sampled aggregate is telemetry; admission reads the owned reservations.
 pub(crate) fn reclaim_dead_process_slots(shmem: &LocalContainerShmem) {
+    let cleaner = current_process_owner();
+    reclaim_dead_process_slots_as(shmem, cleaner);
+}
+
+fn reclaim_dead_process_slots_as(shmem: &LocalContainerShmem, cleaner: u64) {
     for slot in &shmem.procs {
-        let pid = slot.pid.load(Ordering::SeqCst);
-        if pid != 0 && !proc_alive(pid.saturating_abs()) {
-            retire_slot(slot, pid);
+        let owner = slot.pid.snapshot();
+        let pid = ProcessOwner::pid(owner).saturating_abs();
+        let birth = ProcessOwner::start_ticks(owner);
+        let exited = if owner == 0 {
+            false
+        } else if pid == ProcessOwner::pid(cleaner) {
+            let current_birth = ProcessOwner::start_ticks(cleaner);
+            birth != 0 && current_birth != 0 && birth != current_birth
+        } else {
+            !process_matches(pid, birth)
+        };
+        if exited {
+            retire_slot(slot, owner, cleaner);
         }
     }
     publish_usage(shmem);
@@ -135,6 +149,11 @@ pub struct HbmFreeTicket {
 
 impl HbmFreeTicket {
     pub fn finish(self, result: u64) {
+        // A fork from a native callback may return through the parent's hook
+        // stack. Only the originating process may complete this ticket.
+        if self.client.inner.owner_pid != std::process::id() {
+            return;
+        }
         let mut map = self.client.inner.hbm_handle_map.lock().unwrap();
         let mut state = self.record.state.lock().unwrap();
         state.pending_free -= 1;
@@ -274,10 +293,10 @@ pub fn prepare_hbm_retain(clients: impl FnOnce() -> Vec<SchedulerClient>) -> Hbm
 
 impl HbmRetainTicket {
     pub fn finish(self, retained_handle: Option<u64>) {
-        let mut scopes = retain_scopes();
-        if scopes.pid != self.pid {
+        if self.pid != std::process::id() {
             return;
         }
+        let mut scopes = retain_scopes();
         let Some(records) = scopes.active.remove(&self.id) else {
             return;
         };
@@ -355,6 +374,7 @@ struct ContextTiming {
 
 struct SchedulerClientInner {
     shmem: &'static LocalContainerShmem,
+    owner_pid: u32,
     my_proc_idx: usize,
     physical_id: u32,
     contexts: Mutex<HashMap<u64, Arc<ContextTiming>>>,
@@ -442,6 +462,7 @@ impl SchedulerClient {
         let my_proc_idx = Self::register_proc_slot(shmem, my_pid);
         Self {
             inner: Arc::new(SchedulerClientInner {
+                owner_pid: std::process::id(),
                 shmem,
                 my_proc_idx,
                 physical_id,
@@ -612,23 +633,23 @@ impl SchedulerClient {
 
     /// Claim a process slot without clearing an existing same-process ledger.
     fn register_proc_slot(shmem: &'static LocalContainerShmem, pid: i32) -> usize {
-        reclaim_dead_process_slots(shmem);
+        let owner = current_process_owner();
+        reclaim_dead_process_slots_as(shmem, owner);
         for (i, slot) in shmem.procs.iter().enumerate() {
             if slot.pid.load(Ordering::SeqCst) == pid {
                 return i;
             }
         }
         for (i, slot) in shmem.procs.iter().enumerate() {
-            if slot
-                .pid
-                .compare_exchange(0, -pid, Ordering::SeqCst, Ordering::SeqCst)
-                .is_ok()
-            {
+            if slot.pid.replace(
+                0,
+                ProcessOwner::encode(-pid, ProcessOwner::start_ticks(owner)),
+            ) {
                 for used in &slot.hbm_used {
                     used.store(0, Ordering::SeqCst);
                 }
                 slot.is_active.store(1, Ordering::Release);
-                slot.pid.store(pid, Ordering::SeqCst);
+                slot.pid.publish(owner);
                 publish_usage(shmem);
                 return i;
             }
@@ -987,7 +1008,7 @@ impl SchedulerClient {
     }
 
     pub fn post_alloc_hbm_kind(&self, p: u64, size: u64, rts_return: u64, kind: AllocationKind) {
-        if self.inner.is_stub {
+        if self.inner.is_stub || self.inner.owner_pid != std::process::id() {
             return;
         }
         if rts_return == RT_ERROR_NONE {
@@ -1053,6 +1074,7 @@ impl SchedulerClient {
     }
 
     fn refund_hbm(&self, size: u64) {
+        debug_assert_eq!(self.inner.owner_pid, std::process::id());
         let slot = &self.inner.shmem.procs[self.inner.my_proc_idx];
         atomic_saturating_sub(&slot.hbm_used[0], size);
         publish_usage(self.inner.shmem);
@@ -1130,6 +1152,7 @@ impl SchedulerClient {
             Box::leak(Box::new(unsafe { std::mem::zeroed() }));
         Self {
             inner: Arc::new(SchedulerClientInner {
+                owner_pid: std::process::id(),
                 shmem,
                 physical_id: 0,
                 my_proc_idx: 0,
@@ -1147,29 +1170,46 @@ impl SchedulerClient {
     }
 }
 
+fn process_fields(stat: &str) -> Option<(&str, Option<u32>)> {
+    // comm can contain spaces and right parentheses. Everything after its
+    // closing delimiter is numeric except the first field (state).
+    let (_, fields) = stat.rsplit_once(") ")?;
+    let mut fields = fields.split_whitespace();
+    let state = fields.next()?;
+    let birth = fields.nth(18).and_then(|ticks| ticks.parse::<u64>().ok());
+    Some((state, birth.map(|ticks| (ticks as u32).max(1))))
+}
+
+fn current_process_owner() -> u64 {
+    let pid = std::process::id() as i32;
+    let stat = std::fs::read_to_string("/proc/self/stat").ok();
+    let birth = stat
+        .as_deref()
+        .and_then(process_fields)
+        .and_then(|(_, birth)| birth);
+    ProcessOwner::encode(pid, birth.unwrap_or(0))
+}
+
+fn process_matches(pid: i32, birth: u32) -> bool {
+    match fs::read_to_string(format!("/proc/{pid}/stat")) {
+        Ok(stat) => match process_fields(&stat) {
+            Some(("Z" | "X" | "x", _)) => false,
+            Some((_, Some(actual))) if birth != 0 => birth == actual,
+            _ => true, // Keep the charge when process identity is unavailable.
+        },
+        Err(error) => error.kind() != std::io::ErrorKind::NotFound,
+    }
+}
+
 pub(crate) fn proc_alive(pid: i32) -> bool {
-    if pid == std::process::id() as i32 {
-        return true;
-    }
-    match fs::read_to_string(format!("/proc/{}/stat", pid)) {
-        Ok(stat) => {
-            // Extract the process state character (3rd field, after pid and comm)
-            // Format: pid (comm) state ...
-            if let Some(pos) = stat.rfind(')') {
-                let rest = &stat[pos + 2..]; // skip ") "
-                if let Some(ch) = rest.chars().next() {
-                    return ch != 'Z' && ch != 'X' && ch != 'x';
-                }
-            }
-            true // If we can't parse, assume alive
-        }
-        Err(error) => error.kind() != std::io::ErrorKind::NotFound, // retain unreadable owners
-    }
+    pid == std::process::id() as i32 || process_matches(pid, 0)
 }
 
 #[cfg(test)]
 mod tests {
-    use super::{SchedulerClient, SchedulerClientInner, ledger_total, retire_slot};
+    use super::{
+        SchedulerClient, SchedulerClientInner, current_process_owner, ledger_total, retire_slot,
+    };
     use crate::externed_api::{RT_ERROR_MEMORY_ALLOCATION, RT_ERROR_NONE};
     use crate::{config::SchedPolicy, shmem::LocalContainerShmem};
     use std::collections::HashMap;
@@ -1187,6 +1227,7 @@ mod tests {
     ) -> SchedulerClient {
         SchedulerClient {
             inner: Arc::new(SchedulerClientInner {
+                owner_pid: std::process::id(),
                 shmem,
                 my_proc_idx: 0,
                 physical_id,
@@ -1268,7 +1309,11 @@ mod tests {
         // Claim and clear the dead slot while another process publishes a
         // reservation. The live reservation must survive the cleanup.
         reserved.wait();
-        assert!(retire_slot(dead_slot, 4242));
+        assert!(retire_slot(
+            dead_slot,
+            dead_slot.pid.snapshot(),
+            current_process_owner()
+        ));
         finished.wait();
         reserve_thread.join().unwrap();
 
@@ -1380,7 +1425,11 @@ mod tests {
         let client = test_client(shmem);
         assert_eq!(client.check_memory_quota(7), 0);
         assert_eq!(ledger_total(shmem), Some(7));
-        assert!(retire_slot(&shmem.procs[0], 4242));
+        assert!(retire_slot(
+            &shmem.procs[0],
+            shmem.procs[0].pid.snapshot(),
+            current_process_owner()
+        ));
         assert_eq!(ledger_total(shmem), Some(0));
         assert_eq!(
             SchedulerClient::register_proc_slot(shmem, std::process::id() as i32),

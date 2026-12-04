@@ -4,9 +4,6 @@
 
 #![allow(non_snake_case)]
 
-use limiter::externed_api::{RT_ERROR_MEMORY_ALLOCATION, RT_ERROR_NONE};
-use limiter::worker::AllocationKind;
-
 #[repr(C)]
 struct MallocAttribute {
     kind: u32,
@@ -77,25 +74,5 @@ pub extern "C" fn rtsMemMallocPhysical(handle: u64, size: u64, policy: u32, cfg:
             cfg
         )
     };
-    if handle == 0 || size == 0 {
-        return native();
-    }
-    let Some(target) = target_device(cfg) else {
-        return native();
-    };
-    let client = crate::npu_limiter_for_device(target);
-    if !client.is_hbm_limited() {
-        return native();
-    }
-    if client.check_memory_quota(size) != RT_ERROR_NONE {
-        return RT_ERROR_MEMORY_ALLOCATION;
-    }
-    let result = native();
-    let actual_handle = if result == RT_ERROR_NONE {
-        unsafe { std::ptr::read_unaligned(handle as *const u64) }
-    } else {
-        0
-    };
-    client.post_alloc_hbm_kind(actual_handle, size, result, AllocationKind::Physical);
-    result
+    crate::memory::allocate_physical(handle, size, false, || target_device(cfg), native)
 }

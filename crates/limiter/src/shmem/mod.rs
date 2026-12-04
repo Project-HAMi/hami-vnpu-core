@@ -122,12 +122,55 @@ pub struct LocalWorkerReport {
     pub pid: AtomicI32,
 }
 
+/// One atomic owner lets a reaper distinguish separate lifetimes of a reused
+/// PID. The low word is still the signed PID read by the device plugin.
+#[repr(transparent)]
+#[derive(Debug)]
+pub struct ProcessOwner(AtomicU64);
+
+impl ProcessOwner {
+    pub(crate) fn encode(pid: i32, start_ticks: u32) -> u64 {
+        u64::from(pid as u32) | (u64::from(start_ticks) << 32)
+    }
+
+    pub(crate) fn pid(owner: u64) -> i32 {
+        owner as i32
+    }
+
+    pub(crate) fn start_ticks(owner: u64) -> u32 {
+        (owner >> 32) as u32
+    }
+
+    pub(crate) fn snapshot(&self) -> u64 {
+        self.0.load(Ordering::SeqCst)
+    }
+
+    pub fn load(&self, order: Ordering) -> i32 {
+        Self::pid(self.0.load(order))
+    }
+
+    pub(crate) fn publish(&self, owner: u64) {
+        self.0.store(owner, Ordering::SeqCst);
+    }
+
+    pub(crate) fn replace(&self, old: u64, new: u64) -> bool {
+        self.0
+            .compare_exchange(old, new, Ordering::SeqCst, Ordering::SeqCst)
+            .is_ok()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn store(&self, pid: i32, order: Ordering) {
+        self.0.store(Self::encode(pid, 0), order);
+    }
+}
+
 #[repr(C)]
 #[derive(Debug)]
 pub struct ProcessSlot {
-    pub pid: AtomicI32,                        // container PID; 0 = free
-    pub hbm_used: [AtomicU64; NPU_DEVICE_MAX], // per-device HBM bytes; 4B pad precedes (host_pid removed)
-    pub is_active: AtomicU32,                  // 1 = registered
+    pub pid: ProcessOwner, // container PID and lifetime; zero = free
+    pub hbm_used: [AtomicU64; NPU_DEVICE_MAX], // per-device HBM bytes
+    pub is_active: AtomicU32, // 1 = registered
 }
 
 // The device-plugin monitor reads ProcessSlot by hardcoded byte offsets; lock the layout
