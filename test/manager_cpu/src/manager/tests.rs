@@ -35,7 +35,7 @@ fn manager(priority: f64, fixed: bool, average: u64) -> ContainerManager {
     local.manager_generation.store(1, Ordering::Relaxed);
     local
         .manager_heartbeat
-        .store(get_time_us(), Ordering::Relaxed);
+        .store(monotonic_time_us(), Ordering::Relaxed);
     global.slots[0].pid.store(pid, Ordering::Relaxed);
     global.slots[0].generation.store(1, Ordering::Relaxed);
     global.slots[0]
@@ -43,7 +43,7 @@ fn manager(priority: f64, fixed: bool, average: u64) -> ContainerManager {
         .store(priority as u64, Ordering::Relaxed);
     global.slots[0]
         .last_heartbeat
-        .store(get_time_us(), Ordering::Relaxed);
+        .store(monotonic_time_us(), Ordering::Relaxed);
     global.slots[0].is_active.store(1, Ordering::Relaxed);
     global.slots[0]
         .avg_kernel_time
@@ -177,10 +177,10 @@ fn report_aggregation_keeps_ordinary_interval_and_token_count() {
 }
 
 #[test]
-fn overflowing_report_end_is_clamped_instead_of_disappearing() {
+fn overflowing_report_end_cannot_train_the_average() {
     let m = manager(50.0, false, 500);
     report(&m, 0, 7, u64::MAX - 10, 20);
-    assert_eq!(m.aggregate_local_times(7, 13), (10, 1));
+    assert_eq!(m.aggregate_local_times(7, 13), (0, 0));
 }
 
 fn wait_until(mut ready: impl FnMut() -> bool) {
@@ -259,7 +259,7 @@ fn completed_reported_batch_still_updates_execution_statistics() {
         m.local.reports[0].occupied.store(1, Ordering::Release);
         m.local.tokens_remaining.close();
         wait_until(|| m.local.state.load(Ordering::Acquire) == STATE_MEASURING);
-        report_tokens(&m, 0, batch, get_time_us(), 2500, plan.tokens);
+        report_tokens(&m, 0, batch, monotonic_time_us(), 2500, plan.tokens);
         m.local.reported_count.store(1, Ordering::Release);
         run.join().unwrap()
     });
@@ -289,7 +289,7 @@ fn timely_measurement_with_slow_device_drain_updates_execution_statistics() {
         // Measurement begins promptly, but synchronization drains 40ms of device work.
         begin_measurement(&m, 0);
         thread::sleep(Duration::from_millis(40));
-        report(&m, 0, batch, get_time_us() - 40_000, 40_000);
+        report(&m, 0, batch, monotonic_time_us() - 40_000, 40_000);
         run.join().unwrap()
     });
     assert_eq!(result, (40_000, 1));
@@ -307,7 +307,7 @@ fn missing_and_stale_reports_do_not_count_as_completed_work() {
         m.local.active_workers.store(1, Ordering::Release);
         m.local.reported_count.store(1, Ordering::Release); // late previous-batch writer
         m.local.reports[0].occupied.store(1, Ordering::Release);
-        report(&m, 0, 0, get_time_us(), 10_000_000_000);
+        report(&m, 0, 0, monotonic_time_us(), 10_000_000_000);
         m.local.tokens_remaining.close();
         assert_eq!(run.join().unwrap(), (0, 0));
     });
@@ -319,15 +319,23 @@ fn waiting_over_takeover_timeout_keeps_local_lease_without_refreshing_other_owne
     let m = manager(20.0, false, 500);
     m.global.slots[1].is_active.store(1, Ordering::Release);
     m.global.lock_owner.store(1, Ordering::Release);
-    m.global.lock_timestamp.store(u64::MAX, Ordering::Release);
+    m.global.lock_timestamp.store(monotonic_time_us(), Ordering::Release);
     thread::scope(|scope| {
         let run = scope.spawn(|| m.wait_for_global_turn());
-        thread::sleep(Duration::from_millis(3150));
+        let start = Instant::now();
+        let last = loop {
+            let owner_stamp = monotonic_time_us();
+            m.global.lock_timestamp.store(owner_stamp, Ordering::Release);
+            if start.elapsed() >= Duration::from_millis(3150) {
+                break owner_stamp;
+            }
+            thread::sleep(Duration::from_millis(30));
+        };
         assert!(
-            get_time_us().saturating_sub(m.local.manager_heartbeat.load(Ordering::Acquire))
+            monotonic_time_us().saturating_sub(m.local.manager_heartbeat.load(Ordering::Acquire))
                 < 500_000
         );
-        assert_eq!(m.global.lock_timestamp.load(Ordering::Acquire), u64::MAX);
+        assert_eq!(m.global.lock_timestamp.load(Ordering::Acquire), last);
         // Stop the other owner's heartbeat; the global watchdog still works.
         m.global.lock_timestamp.store(0, Ordering::Release);
         assert!(run.join().unwrap());
@@ -417,7 +425,7 @@ fn rest_releases_global_turn_and_preserves_other_owners_heartbeat() {
     m.global.slots[1].is_active.store(1, Ordering::Release);
     m.global.slots[1]
         .last_heartbeat
-        .store(get_time_us(), Ordering::Release);
+        .store(monotonic_time_us(), Ordering::Release);
     m.schedule_rest_wait(50_000);
     assert!(m.pass_baton());
     assert_eq!(m.global.lock_owner.load(Ordering::Acquire), 1);
@@ -444,7 +452,7 @@ fn handoff_ignores_duplicate_old_queue_entries_and_skips_dead_slots() {
     m.global.slots[2].is_active.store(1, Ordering::Release);
     m.global.slots[2]
         .last_heartbeat
-        .store(get_time_us(), Ordering::Release);
+        .store(monotonic_time_us(), Ordering::Release);
     for _ in 0..128 {
         m.global.lock_owner.store(0, Ordering::Release);
         assert!(m.pass_baton());
@@ -469,7 +477,7 @@ fn delayed_report_after_token_exhaustion_cannot_train_average() {
         // The next request/hook arrives within the 500ms completion grace, but
         // its event interval includes an idle gap after the last admission.
         thread::sleep(Duration::from_millis(40));
-        report(&m, 0, batch, get_time_us() - 40_000, 40_000);
+        report(&m, 0, batch, monotonic_time_us() - 40_000, 40_000);
         m.local.reported_count.store(1, Ordering::Release);
         run.join().unwrap()
     });
@@ -492,8 +500,8 @@ fn mixed_timed_and_untimed_workers_do_not_train_a_partial_average() {
         }
         m.local.tokens_remaining.close();
         wait_until(|| m.local.state.load(Ordering::Acquire) == STATE_MEASURING);
-        report(&m, 0, batch, get_time_us(), 2500);
-        report(&m, 1, batch, get_time_us(), 0);
+        report(&m, 0, batch, monotonic_time_us(), 2500);
+        report(&m, 1, batch, monotonic_time_us(), 0);
         assert_eq!(run.join().unwrap(), (0, 0));
     });
 }
@@ -522,7 +530,7 @@ fn manager_observation_gap_before_measuring_cannot_train_idle_time() {
             thread::sleep(Duration::from_millis(40));
         }
         wait_until(|| m.local.state.load(Ordering::Acquire) == STATE_MEASURING);
-        report(&m, 0, batch, get_time_us() - 40_000, 40_000);
+        report(&m, 0, batch, monotonic_time_us() - 40_000, 40_000);
         assert_eq!(run.join().unwrap(), (0, 0));
     });
 }
@@ -634,7 +642,7 @@ fn physical_card_domains_keep_registry_quota_and_allowance_independent() {
     let directory = std::env::temp_dir().join(format!(
         "vnpu-card-domains-{}-{}",
         std::process::id(),
-        SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_nanos()
+        std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos()
     ));
     let base = ManagerConfig {
         global_shm_path: directory.join("global").to_str().unwrap().to_owned(),
@@ -651,8 +659,8 @@ fn physical_card_domains_keep_registry_quota_and_allowance_independent() {
     let b = base.for_device(3);
     let global_a = crate::shmem::setup::open_global_registry(&a.global_shm_path);
     let global_b = crate::shmem::setup::open_global_registry(&b.global_shm_path);
-    let local_a = crate::shmem::setup::create_shmem::<LocalContainerShmem>(&a.local_shm_path);
-    let local_b = crate::shmem::setup::create_shmem::<LocalContainerShmem>(&b.local_shm_path);
+    let local_a = crate::shmem::setup::open_or_create_local(&a.local_shm_path).unwrap();
+    let local_b = crate::shmem::setup::open_or_create_local(&b.local_shm_path).unwrap();
     let pid = std::process::id() as i32;
     let manager_a = new_leased_manager(global_a, local_a, pid, a.clone()).unwrap();
     let manager_b = new_leased_manager(global_b, local_b, pid, b).unwrap();
@@ -681,7 +689,7 @@ fn physical_card_domains_keep_registry_quota_and_allowance_independent() {
 
     // A later client mapping the same card observes its live ledger; another card
     // cannot reset it merely because both manager threads have the same PID.
-    let reopened = crate::shmem::setup::create_shmem::<LocalContainerShmem>(&a.local_shm_path);
+    let reopened = crate::shmem::setup::open_or_create_local(&a.local_shm_path).unwrap();
     assert_eq!(reopened.memory_used.load(Ordering::Acquire), 1024 * MB_TO_BYTES);
     assert_eq!(reopened.procs[0].hbm_used[0].load(Ordering::Acquire), 1024 * MB_TO_BYTES);
     assert_eq!(reopened.tokens_remaining.remaining(), 17);

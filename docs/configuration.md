@@ -58,8 +58,8 @@ Leave the timing controls at their defaults unless measuring a particular schedu
 
 | Variable | Default | Effect and parsing |
 | --- | --- | --- |
-| `NPU_TOKEN_SCALE` | `100.0` | Floating-point multiplier for admission batch size and the `fixed` rest calculation. Parsed values are floored at `0.1`; an unparsable string falls back to `1.0`, which differs from the unset default. Use finite positive values. |
-| `NPU_AVG_ALPHA` | `0.7` | Floating-point weight for updating measured average kernel time. Higher values respond faster to new measurements. Unparsable strings fall back to `0.7`; parsed values are clamped to `0.05`–`0.95`. Use finite values. |
+| `NPU_TOKEN_SCALE` | `100.0` | Floating-point multiplier for admission batch size and the `fixed` rest calculation. Parsed values are floored at `0.1`; an unparsable or non-finite value falls back to `1.0`, which differs from the unset default. Use finite positive values. |
+| `NPU_AVG_ALPHA` | `0.7` | Floating-point weight for updating measured average kernel time. Higher values respond faster to new measurements. Unparsable or non-finite values fall back to `0.7`; parsed values are clamped to `0.05`–`0.95`. Use finite values. |
 | `RUST_LOG` | `info` | `env_logger` filter, for example `RUST_LOG=limiter=debug,hook=debug`. Spatial initialization/fatal diagnostics also write directly to stderr. |
 | `RUST_LOG_STYLE` | `auto` | `env_logger` color style: `auto`, `always`, or `never`. This does not affect direct stderr diagnostics. |
 

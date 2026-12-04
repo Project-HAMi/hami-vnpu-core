@@ -160,6 +160,55 @@ fn supervisor_rejects_identical_paths_without_truncating_the_registry() {
 }
 
 #[test]
+fn local_mapping_rejects_wrong_sizes_without_changing_the_file() {
+    use crate::shmem::{LocalContainerShmem, setup};
+    let fixture = Fixture::new();
+    let path = fixture.0.join("local");
+    for size in [0, 32, size_of::<LocalContainerShmem>() + 8] {
+        let contents = vec![0x5a; size];
+        std::fs::write(&path, &contents).unwrap();
+        assert_eq!(
+            setup::open_local(path.to_str().unwrap())
+                .unwrap_err()
+                .kind(),
+            std::io::ErrorKind::InvalidData
+        );
+        assert_eq!(
+            setup::open_or_create_local(path.to_str().unwrap())
+                .unwrap_err()
+                .kind(),
+            std::io::ErrorKind::InvalidData
+        );
+        assert_eq!(std::fs::read(&path).unwrap(), contents);
+    }
+}
+
+#[test]
+fn concurrent_local_mapping_creation_preserves_shared_state() {
+    use crate::shmem::setup;
+    let fixture = Fixture::new();
+    let path = fixture.0.join("local");
+    // A previous creator can die leaving an undersized temporary file.
+    let abandoned = fixture.0.join("local.tmp.17.0");
+    std::fs::write(&abandoned, b"").unwrap();
+    let barrier = std::sync::Arc::new(std::sync::Barrier::new(16));
+    std::thread::scope(|scope| {
+        for _ in 0..16 {
+            let barrier = barrier.clone();
+            let path = &path;
+            scope.spawn(move || {
+                barrier.wait();
+                let value = setup::open_or_create_local(path.to_str().unwrap()).unwrap();
+                value.memory_used.fetch_add(1, Ordering::SeqCst);
+            });
+        }
+    });
+    let value = setup::open_local(path.to_str().unwrap()).unwrap();
+    assert_eq!(value.memory_used.load(Ordering::SeqCst), 16);
+    assert_eq!(std::fs::metadata(abandoned).unwrap().len(), 0);
+}
+
+#[test]
 fn registry_transaction_serializes_different_processes() {
     let _fixtures = crate::SUBPROCESS_FIXTURES.lock().unwrap();
     let fixture = Fixture::new();

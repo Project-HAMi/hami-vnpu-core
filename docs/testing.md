@@ -130,6 +130,7 @@ fake SDKs. These CPU artifacts have not passed real-SDK release verification.
 | `test/process_local.sh` | Actual per-process cache, concurrent initialization and real fork cases. |
 | `test/spatial_cpu/run.py` | Actual built Rust hook library preloaded into a C client with fake ACL: ceil budgets, resets, API failures, device/context switching and fork handling. |
 | `test/host_args.sh` | HostArgs ABI, capture, admission, nested delegation, per-card routing, threads/fork, and cached launch calls after the application releases its ACL handle. |
+| `test/scheduler_recovery.py` | Two actual preloaded processes with a fake runtime and opposing wall-clock jumps. Checks that the live lease survives clock skew, then kills the manager and checks takeover and HBM reclamation. |
 | Documentation links | Local Markdown link destinations in the root READMEs and `docs/`; no external requests or rendered-anchor checks. |
 
 The [workflow](../.github/workflows/ci.yml) runs on pull requests, pushes to `main`
@@ -260,6 +261,8 @@ CPU 脚本在临时目录构建，退出时清理，不替换已安装的库。�
   设备/上下文切换及 fork 行为。
 - HostArgs：ABI、capture、准入、嵌套转调、按卡路由、线程/fork，以及应用释放 ACL 句柄后的缓存调用。
 - DCMI helper：使用 fake DCMI 驱动运行实际 helper/拦截库，覆盖物理卡/芯片选择、错误、超时、子孙进程回收、helper 旁路、旧协议拒绝、SHM 别名，以及 chdir 后的相对路径。
+- Scheduler recovery：两个实际预加载进程使用 fake runtime 并分别向前和向后跳变墙钟，
+  验证 manager 租约稳定，随后用 SIGKILL 验证接管和显存回收。
 - 文档：检查根目录 README 与 `docs/` 的本地 Markdown 链接目标；不访问外部链接，
   不检查渲染后的锚点。
 
@@ -281,3 +284,22 @@ Core 发布前，应在目标 CANN/驱动环境核对实际选卡和核心预算
 [已有空分验证](spatial-policy.md) 单独说明了其硬件与负载范围。
 
 部署配套产物前，请参阅[调度升级与真机验证](scheduler-upgrade.md)。
+
+### 协议 7 真机验收
+
+时分策略控制 Hook 准入。全局看门狗可以回收调度权，已获准但尚未返回的 native
+调用，以及已提交给设备的 kernel，仍可能跨过调度权交接。POSIX 注册表锁在进程退出
+时由内核释放。如果进程停在锁内（例如 `SIGSTOP`），单纯等待心跳超时无法解锁。
+显存上限按 Hook 账本判断，DCMI 是诊断快照，聚合显存计数也允许短暂滞后。
+
+在隔离的昇腾节点部署同一次构建的 `libvnpu.so` 和 `vnpu-dcmi`，记录卡型、
+宿主驱动、容器 CANN、业务框架、物理卡 ID、镜像和库的摘要。用同卡同负载的原版数据
+作为性能基线。先运行现有 [DCMI smoke](scheduler-upgrade.md)，再完成下列实机实验。
+
+| 验收范围 | 实机步骤与应保存的结果 |
+| --- | --- |
+| 协议升级与设备插件 | 协调停机后用新文件启动，验证协议 6 的残留状态被拒绝，并确认回滚也使用独立状态。对照 Pod 视角、设备插件和核心日志，核对每个物理卡的额度、PID、已用显存和就绪状态。 |
+| manager 接管 | 在 IDLE、RUNNING、MEASURING 分别终止 manager，验证存活 worker 恢复推进、代次增加、旧 manager 恢复执行时不能覆盖继任者状态。模拟单进程组没有继任者，记录退出时延。测量中暂停 native launch，确认超时样本未进入均值，并记录驱动上已提交算子的行为。 |
+| 显存记账 | 同卡两个 Pod 并发申请到配额，逐项对照普通、Cached、DVPP、物理分配及 retain/free 的返回码、Hook 账本和 DCMI 快照。覆盖失败回滚、进程在设备调用中途退出、跨卡释放和逻辑卡交换。记录原生缓存与只走驱动路径造成的账本差异。 |
+| 时分算力 | 在不同份额混跑 dynamic、fixed、overdraft，执行单流、多流、长 kernel、图捕获和回放。记录准入进度、实际设备时间、公平性以及吞吐和 P95/P99 延迟。用不同负载强度核对固定策略的 run/rest 比例和 overdraft 的借用上限。 |
+| 空分及 SDK/驱动矩阵 | 在各目标卡型、CANN 和驱动组合上核对 Cube/Vector 限制及算子覆盖。测单任务和多任务的有效吞吐、并发与尾延迟。覆盖 device/context 重置、跨卡 stream 和目标业务（例如 vLLM Ascend）的冷启动、显存 profiling、预热、请求和长稳。 |

@@ -58,6 +58,15 @@ pub enum SchedPolicy {
 }
 
 impl SchedPolicy {
+    pub(crate) fn shared_id(self) -> u32 {
+        match self {
+            Self::Dynamic => 1,
+            Self::Fixed => 2,
+            Self::Overdraft => 3,
+            Self::Spatial => 4,
+        }
+    }
+
     pub fn as_str(self) -> &'static str {
         match self {
             Self::Dynamic => "dynamic",

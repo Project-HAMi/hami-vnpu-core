@@ -1,8 +1,9 @@
-//! Shared accounting for virtual device allocation entry points.
+//! Shared accounting for device allocation entry points.
 
 use std::cell::Cell;
 
 use limiter::externed_api::{RT_ERROR_MEMORY_ALLOCATION, RT_ERROR_NONE};
+use limiter::worker::{AllocationKind, SchedulerClient};
 
 const MAX_NATIVE_DEPTH: usize = 32;
 
@@ -100,6 +101,41 @@ pub(crate) fn allocate_virtual(
     legacy_malloc: bool,
     native: impl FnOnce() -> u64,
 ) -> u64 {
+    allocate(
+        output,
+        size,
+        AllocationKind::Virtual,
+        legacy_malloc,
+        || Some(crate::npu_limiter()),
+        native,
+    )
+}
+
+pub(crate) fn allocate_physical(
+    output: u64,
+    size: u64,
+    legacy_malloc: bool,
+    target: impl FnOnce() -> Option<i32>,
+    native: impl FnOnce() -> u64,
+) -> u64 {
+    allocate(
+        output,
+        size,
+        AllocationKind::Physical,
+        legacy_malloc,
+        || target().map(crate::npu_limiter_for_device),
+        native,
+    )
+}
+
+fn allocate(
+    output: u64,
+    size: u64,
+    kind: AllocationKind,
+    legacy_malloc: bool,
+    client: impl FnOnce() -> Option<&'static SchedulerClient>,
+    native: impl FnOnce() -> u64,
+) -> u64 {
     let current = state();
     if current.initializing || current.outputs[..current.depth].contains(&output) {
         // Cached/configured allocators may delegate to another exported entry
@@ -116,7 +152,10 @@ pub(crate) fn allocate_virtual(
         // Runtime resources created while initializing this client can reenter
         // an allocation hook; do not recursively enter its OnceLock.
         let _initializing = Initializing::enter();
-        crate::npu_limiter()
+        client()
+    };
+    let Some(client) = client else {
+        return invoke(output, native);
     };
     if !client.is_hbm_limited() {
         return invoke(output, native);
@@ -126,13 +165,12 @@ pub(crate) fn allocate_virtual(
     }
     let result = invoke(output, native);
     if result == RT_ERROR_NONE {
-        // The successful runtime allocation published its pointer at output.
-        let pointer = unsafe { std::ptr::read_unaligned(output as *const u64) };
-        client.post_alloc_hbm(pointer, size, result);
+        let handle = unsafe { std::ptr::read_unaligned(output as *const u64) };
+        client.post_alloc_hbm_kind(handle, size, result, kind);
     } else {
-        client.post_alloc_hbm(0, size, result);
+        client.post_alloc_hbm_kind(0, size, result, kind);
         if legacy_malloc {
-            // Preserve rtMalloc's existing error translation only after its
+            // Preserve the legacy allocator's error translation only after its
             // own quota reservation. Native aliases and unlimited calls return
             // above, so their native errors remain untouched.
             return RT_ERROR_MEMORY_ALLOCATION;
@@ -203,7 +241,6 @@ pub(crate) fn free_with_accounting(
     kind: limiter::worker::AllocationKind,
     native: impl FnOnce() -> u64,
 ) -> u64 {
-    use limiter::worker::AllocationKind;
     let key = (
         if kind == AllocationKind::Virtual {
             0

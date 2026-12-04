@@ -1,5 +1,5 @@
 #![allow(non_snake_case)]
-use limiter::externed_api::{RT_ERROR_MEMORY_ALLOCATION, RT_ERROR_NONE};
+use limiter::externed_api::RT_ERROR_NONE;
 use limiter::worker::AllocationKind;
 
 #[unsafe(no_mangle)]
@@ -12,7 +12,7 @@ pub extern "C" fn rtAicpuKernelLaunchExWithArgs(
     stm: u64,
     flags: u32,
 ) -> u64 {
-    crate::host_args::admit_legacy_launch(stm);
+    let _admission = crate::host_args::admit_legacy_launch(stm);
     passthrough!(
         "rtAicpuKernelLaunchExWithArgs",
         (u32, u64, u32, u64, u64, u64, u32),
@@ -35,7 +35,7 @@ pub extern "C" fn rtAicpuKernelLaunchWithFlag(
     stm: u64,
     flags: u32,
 ) -> u64 {
-    crate::host_args::admit_legacy_launch(stm);
+    let _admission = crate::host_args::admit_legacy_launch(stm);
     passthrough!(
         "rtAicpuKernelLaunchWithFlag",
         (u64, u32, u64, u64, u64, u32),
@@ -58,7 +58,7 @@ pub extern "C" fn rtKernelLaunchWithFlagV2(
     flags: u32,
     cfgInfo: u64,
 ) -> u64 {
-    crate::host_args::admit_legacy_launch(stm);
+    let _admission = crate::host_args::admit_legacy_launch(stm);
     passthrough!(
         "rtKernelLaunchWithFlagV2",
         (u64, u32, u64, u64, u64, u32, u64),
@@ -82,7 +82,7 @@ pub extern "C" fn rtKernelLaunchWithHandleV2(
     stm: u64,
     cfgInfo: u64,
 ) -> u64 {
-    crate::host_args::admit_legacy_launch(stm);
+    let _admission = crate::host_args::admit_legacy_launch(stm);
     passthrough!(
         "rtKernelLaunchWithHandleV2",
         (u64, u64, u32, u64, u64, u64, u64),
@@ -98,7 +98,7 @@ pub extern "C" fn rtKernelLaunchWithHandleV2(
 
 #[unsafe(no_mangle)]
 pub extern "C" fn rtModelExecute(mdl: u64, stm: u64, flag: u32) -> u64 {
-    crate::host_args::admit_legacy_launch(stm);
+    let _admission = crate::host_args::admit_legacy_launch(stm);
     passthrough!("rtModelExecute", (u64, u64, u32), mdl, stm, flag)
 }
 
@@ -143,66 +143,31 @@ pub extern "C" fn rtMemAlloc(devPtr: u64, size: u64, policy: u32, flags: u32, cf
 
 #[unsafe(no_mangle)]
 pub extern "C" fn rtMallocPhysical(handle: u64, size: u64, prop: u64, flags: u64) -> u64 {
-    // rtDrvMemProp_t in CANN 8.5.2 begins with uint32 side, uint32 devid.
-    // Device memory is side=1, and devid is the target logical ordinal. ACL's
-    // public physical-memory property has a DIFFERENT layout.
-    let target = if prop != 0 {
-        let prefix = unsafe { std::ptr::read_unaligned(prop as *const [u32; 2]) };
-        (prefix[0] == 1)
-            .then_some(prefix[1])
-            .filter(|id| *id <= i32::MAX as u32)
-            .filter(|id| {
-                let mut physical = 0;
-                unsafe { limiter::externed_api::rtGetDevicePhyIdByIndex(*id, &mut physical) == 0 }
-            })
-    } else {
-        None
+    let target = || {
+        // rtDrvMemProp_t begins with uint32 side, uint32 devid. Device memory
+        // is side=1. ACL's physical-memory property uses a different layout.
+        if prop == 0 {
+            return None;
+        }
+        let [side, logical] = unsafe { std::ptr::read_unaligned(prop as *const [u32; 2]) };
+        let logical = i32::try_from(logical).ok()?;
+        let mut physical = 0;
+        (side == 1
+            && unsafe {
+                limiter::externed_api::rtGetDevicePhyIdByIndex(logical as u32, &mut physical)
+            } == 0)
+            .then_some(logical)
     };
-    let Some(target) = target else {
-        // Host allocations and invalid/null properties retain native validation.
-        return passthrough!(
+    crate::memory::allocate_physical(handle, size, true, target, || {
+        passthrough!(
             "rtMallocPhysical",
             (u64, u64, u64, u64),
             handle,
             size,
             prop,
             flags
-        );
-    };
-    let client = crate::npu_limiter_for_device(target as i32);
-    if client.is_hbm_limited() {
-        if client.check_memory_quota(size) == 0 {
-            let ret = passthrough!(
-                "rtMallocPhysical",
-                (u64, u64, u64, u64),
-                handle,
-                size,
-                prop,
-                flags
-            );
-            if ret == RT_ERROR_NONE {
-                // malloc successfully
-                let actual_handle = unsafe { *(handle as *const u64) };
-                client.post_alloc_hbm_kind(actual_handle, size, ret, AllocationKind::Physical);
-                return RT_ERROR_NONE;
-            } else {
-                // malloc failed
-                client.post_alloc_hbm_kind(0, size, ret, AllocationKind::Physical);
-                return RT_ERROR_MEMORY_ALLOCATION;
-            }
-        } else {
-            return RT_ERROR_MEMORY_ALLOCATION;
-        }
-    }
-
-    passthrough!(
-        "rtMallocPhysical",
-        (u64, u64, u64, u64),
-        handle,
-        size,
-        prop,
-        flags
-    )
+        )
+    })
 }
 
 // CANN's runtime ABI takes the mapped VA first, then the output handle.

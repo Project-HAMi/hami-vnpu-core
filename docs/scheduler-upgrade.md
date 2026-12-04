@@ -42,9 +42,13 @@ Normal tickets atomically bind a batch ID to the remaining balance. A worker
 paused across a round change cannot spend a replacement batch's tickets using
 its old snapshot. A rejected stale attempt returns to state/context initialization.
 
-An upgrade from the original queue protocol or fenced protocols 2/3/4/5 requires a
-coordinated restart. Protocol 6 preserves the 2848-byte global layout and the
-device-plugin process-memory offsets. The local layout grows to 6768 bytes. The normal
+An upgrade from the original queue protocol or fenced protocols 2–6 requires a
+coordinated restart. Protocol 7 uses Linux `CLOCK_MONOTONIC` microseconds for
+heartbeats, the global turn watchdog and host-side report timestamps. Processes
+sharing the global registry must use the same Linux time namespace. Processes
+sharing a local file must also use the same PID namespace and the same global
+registry. Global and local sizes are 2848 and 6768 bytes, respectively. The device
+plugin's offsets and the local `initialized` values (0/1) remain compatible. The normal
 ticket word at local offset 40 now stores the balance in its low 21 bits and the
 batch ID in its upper 43 bits. Diagnostic readers must decode that word; old
 workers must not share these files. Batch tags are never reused: after the maximum
@@ -55,9 +59,26 @@ these counts with their completed reports. Timing averages exclude debited
 reservations rejected by the admission post-check.
 Permanent publication failure stops the manager and releases its lease through
 supervisor cleanup before the next bounded election retry.
-Equal file sizes do not imply protocol compatibility.
-An incompatible registry exits with code 78 instead of starting an unlimited
-worker; repeatedly restarting a Pod cannot repair that registry.
+Use a filesystem supporting hard links for both shared-memory directories.
+Keep shared files for the lifetime of participants on the current boot. After a
+node reboot, start with fresh files before resuming workloads.
+
+A fresh local file is sized before publishing its final path. An interrupted
+creation can leave a temporary sibling, which does not block a later creator.
+An existing file must have the expected size and is never resized. The policy
+and quotas are bound to the local file before the first election and checked
+again on takeover. The low word of each process owner is still its signed PID.
+The former padding holds the low 32 bits of its procfs start time so the reaper
+can reject a reused PID. If procfs identity is unavailable, reaping retains
+an otherwise live owner's charge.
+
+Normal and overdraft tickets require a fresh local manager heartbeat. If a fresh
+lease is absent for five seconds after a waiting worker detects its loss, the
+process exits with status 78.
+Waiting for a live manager to receive its turn can take longer. A timing report
+waits for admitted native launches in that context to return before placing its
+tail event. The manager still has a bounded report deadline. An incompatible
+registry or local configuration also exits with status 78.
 
 1. Back up the workload configuration and installed artifacts. With KServe, pause
    the InferenceServices using the controller's stop mechanism.
@@ -108,16 +129,30 @@ DCMI 查询在全新进程中执行，由独立 subreaper 超时终止并回收�
 普通令牌将批次号和余额绑定在同一个原子值中。跨轮次暂停的 worker 不能用旧快照
 消耗新批次的令牌；过期尝试会重新检查状态并初始化当前批次的上下文。
 
-旧队列协议及协议 2/3/4/5 升级到协议 6 必须协调停机。全局结构仍为 2848 字节，
-本地结构增至 6768 字节，保留设备插件读取的进程显存偏移。本地偏移 40 的普通令牌字
+旧队列协议及协议 2–6 升级到协议 7 必须协调停机。心跳、全局调度权看门狗和主机侧
+上报时间均使用 Linux `CLOCK_MONOTONIC` 微秒。同一个全局注册表的参与者必须处在同一
+Linux time namespace。共享本地文件的进程还必须处在同一 PID namespace，并使用同一个
+全局注册表。全局和本地结构分别为 2848、6768 字节。设备插件的读取偏移和
+`initialized` 的 0/1 取值保持兼容。本地偏移 40 的普通令牌字
 改为低 21 位存余额、高 43 位存批次号；诊断工具必须解码，旧 worker 不能共享这些文件。
 批次号不回绕复用，达到 43 位上限后停止准入，需要协调停机并重建共享状态。
 32 个 worker 的测量入口时间戳仍从偏移 6256 开始。
 偏移 6512 新增 32 个实际准入计数，与完成报告的 batch 一起发布。
 耗时均值使用这些计数，排除扣款后被准入复核拒绝的预留。
 永久发布失败会退出 manager，由 supervisor 清理租约后再按有界周期重试选主。
-文件大小相同不代表协议兼容。
-不兼容时进程以 78 退出，单独反复重启 Pod 无法恢复。
+两个共享内存目录都需要支持硬链接。共享文件只供本次节点启动期间的参与者使用，
+节点重启后应使用新文件恢复业务。
+
+本地文件先定长再发布正式路径。创建者中途退出可能留下临时文件，后继可重新创建。
+已有文件大小必须符合预期，运行时不会调整它。首次选主前会绑定策略和配额，接管时
+复核。进程槽位的低 32 位仍为有符号 PID，原填充区记录 procfs 启动时间的低 32 位，
+用于识别被复用的 PID。procfs 无法确认时，仍存活的进程保留其显存额度占用。
+
+普通与透支准入均要求本地 manager 心跳有效。等待者发现租约失效，且持续五秒未恢复时，
+进程以 78 退出。manager 仍存活时，
+等待全局轮转可以超过十秒。同一 context 中已准入的 native launch 返回前，worker
+不会插入批次结束事件。manager 等待报告仍有上限。注册表或本地配置不兼容也会以
+78 退出。
 
 按上述步骤备份配置、暂停同卡全部服务、确认映射退出，再安装成对产物并归档旧共享状态。
 恢复时让库重新创建文件，注意当前路径追加 `.device-<物理卡 ID>`。

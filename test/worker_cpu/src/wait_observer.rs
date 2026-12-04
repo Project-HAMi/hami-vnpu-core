@@ -52,13 +52,17 @@ impl<T> Drop for WriteGuard<'_, T> {
 }
 
 pub mod futex {
-    pub use crate::raw_futex::{wake, wake_all, wait_timeout};
+    pub use crate::raw_futex::{wake, wake_all};
     use super::*;
-    pub fn wait(atom: &std::sync::atomic::AtomicU32, expected: u32) {
+    pub fn wait_timeout(atom: &std::sync::atomic::AtomicU32, expected: u32, timeout: u64) {
+        if timeout < 200_000 {
+            crate::raw_futex::wait_timeout(atom, expected, timeout);
+            return;
+        }
         WAIT_CALLS.fetch_add(1, Ordering::Relaxed);
         WAIT_TID.store(unsafe { libc::syscall(libc::SYS_gettid) } as i32, Ordering::Release);
         if CHANGE_BEFORE_SYSCALL.swap(false, Ordering::AcqRel) { publish_next_batch(); }
-        crate::raw_futex::wait(atom, expected);
+        crate::raw_futex::wait_timeout(atom, expected, timeout);
         WAIT_ERRNO.store(std::io::Error::last_os_error().raw_os_error().unwrap_or(0), Ordering::Release);
     }
 }
