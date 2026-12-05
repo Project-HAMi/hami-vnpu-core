@@ -7,6 +7,9 @@ pub mod dynamic;
 #[macro_export]
 macro_rules! check_rts { ($call:expr) => {{ ($call) as u32 }}; }
 macro_rules! passthrough {
+    ($name:literal, ($($kind:ty),*) -> $ret:ty, $fallback:expr; $($arg:expr),*) => {
+        crate::native($name, &[$($arg as u64),*]) as $ret
+    };
     ($name:literal, ($($kind:ty),*), $($arg:expr),*) => {
         crate::native($name, &[$($arg as u64),*])
     };
@@ -15,8 +18,8 @@ include!(concat!(env!("OUT_DIR"), "/source.rs"));
 pub mod shmem { include!(concat!(env!("OUT_DIR"), "/shared.rs")); }
 
 #[derive(Clone, Debug, PartialEq)]
-pub enum Call { StreamCreate(u64), EventCreate(u64), Record(u64,u64), Wait(u64,u64),
-    StreamSync(u64), DeviceSync, Elapsed(u64,u64), Capture(u64), Native(&'static str, Vec<u64>,u64) }
+pub enum Call { EventCreate(u64), Record(u64,u64),
+    StreamSync(u64), DeviceSync, Query(u64), Elapsed(u64,u64), Capture(u64), Native(&'static str, Vec<u64>,u64) }
 pub static CALLS: std::sync::Mutex<Vec<Call>> = std::sync::Mutex::new(Vec::new());
 pub fn trace(call: Call) { CALLS.lock().unwrap().push(call); }
 pub fn calls() -> Vec<Call> { CALLS.lock().unwrap().clone() }
@@ -34,6 +37,14 @@ pub fn npu_limiter_for_device(logical: i32) -> &'static worker::SchedulerClient 
         0 => CLIENT.get().expect("test client not installed"),
         1 => DEVICE_ONE.get().expect("target card client not installed"),
         _ => panic!("invalid test logical device"),
+    }
+}
+pub(crate) fn measurement_clients(device: Option<i32>) -> Vec<&'static worker::SchedulerClient> {
+    match device {
+        Some(0) => CLIENT.get().into_iter().collect(),
+        Some(1) => DEVICE_ONE.get().into_iter().collect(),
+        Some(_) => Vec::new(),
+        None => [CLIENT.get(), DEVICE_ONE.get()].into_iter().flatten().collect(),
     }
 }
 pub(crate) fn claim_hbm_free(handle: u64, kind: worker::AllocationKind) -> Option<worker::HbmFreeTicket> {
@@ -70,9 +81,13 @@ fn native(name: &'static str, args: &[u64]) -> u64 {
 }
 pub mod externed_api {
     use super::{Call,trace};
+    use std::collections::{HashMap, HashSet};
+    use std::sync::{LazyLock, Mutex};
     use std::sync::atomic::{AtomicU64,Ordering};
-    static OWNERS: std::sync::LazyLock<std::sync::Mutex<std::collections::HashMap<u64, u64>>> =
-        std::sync::LazyLock::new(|| std::sync::Mutex::new(std::collections::HashMap::new()));
+    static OWNERS: LazyLock<Mutex<HashMap<u64, u64>>> = LazyLock::new(Mutex::default);
+    static EVENT_STREAMS: LazyLock<Mutex<HashMap<u64, u64>>> = LazyLock::new(Mutex::default);
+    static PENDING_STREAMS: LazyLock<Mutex<HashSet<u64>>> = LazyLock::new(Mutex::default);
+    static UPDATING_STREAMS: LazyLock<Mutex<HashSet<u64>>> = LazyLock::new(Mutex::default);
     fn track_resource(handle: u64) { OWNERS.lock().unwrap().insert(handle, CONTEXT.get()); }
     fn check_resource(handle: u64) {
         if let Some(owner) = OWNERS.lock().unwrap().get(&handle) {
@@ -80,21 +95,55 @@ pub mod externed_api {
         }
     }
     static NEXT: AtomicU64 = AtomicU64::new(100);
-    pub static SYNC_OBSERVER: std::sync::Mutex<Option<fn()>> = std::sync::Mutex::new(None);
     pub static CAPTURE_STATUS: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
-    pub static FAILURE_STAGE: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+    pub static FAIL_QUERY: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
     pub static ELAPSED_BITS: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(2.5f32.to_bits());
     pub const RT_ERROR_NONE: u64 = 0;
     pub const RT_ERROR_MEMORY_ALLOCATION: u64 = 207001;
-    pub unsafe fn rtStreamCreate(out: *mut u64, _: i32) -> i32 { unsafe { *out = NEXT.fetch_add(1,Ordering::Relaxed); } track_resource(unsafe { *out }); trace(Call::StreamCreate(CONTEXT.get())); 0 }
+    pub const DEFAULT_CONTEXT: u64 = 901;
     pub unsafe fn rtEventCreate(out: *mut u64) -> usize { unsafe { *out = NEXT.fetch_add(1,Ordering::Relaxed); } track_resource(unsafe { *out }); trace(Call::EventCreate(CONTEXT.get())); 0 }
-    pub unsafe fn rtEventRecord(event: u64, stream: u64) -> usize { check_resource(event); check_resource(stream); trace(Call::Record(event,stream)); let stage=FAILURE_STAGE.load(Ordering::Relaxed); if matches!((stage,event),(1,11)|(3,13)|(5,12)) {17} else {0} }
-    pub unsafe fn rtStreamWaitEvent(stream: u64, event: u64) -> usize { check_resource(stream); check_resource(event); trace(Call::Wait(stream,event)); if FAILURE_STAGE.load(Ordering::Relaxed)==4 {17} else {0} }
-    pub unsafe fn rtStreamSynchronize(stream: u64) -> i32 { check_resource(stream); trace(Call::StreamSync(stream)); let observer = *SYNC_OBSERVER.lock().unwrap(); if let Some(observe) = observer { observe(); } if FAILURE_STAGE.load(Ordering::Relaxed)==6 {17} else {0} }
-    pub unsafe fn rtDeviceSynchronize() -> i32 { trace(Call::DeviceSync); if FAILURE_STAGE.load(Ordering::Relaxed)==8 {17} else {0} }
-    pub unsafe fn rtEventElapsedTime(out: *mut f32, first: u64,last:u64) -> usize { check_resource(first); check_resource(last); trace(Call::Elapsed(first,last)); unsafe { *out = f32::from_bits(ELAPSED_BITS.load(Ordering::Relaxed)); } if FAILURE_STAGE.load(Ordering::Relaxed)==7 {17} else {0} }
-    std::thread_local! { static CONTEXT: std::cell::Cell<u64> = const { std::cell::Cell::new(0) }; }
+    pub unsafe fn create_measurement_event(out: *mut u64) -> i32 {
+        unsafe { rtEventCreate(out) as i32 }
+    }
+    pub unsafe fn rtEventRecord(event: u64, stream: u64) -> usize {
+        check_resource(event);
+        check_resource(stream);
+        assert!(!UPDATING_STREAMS.lock().unwrap().contains(&stream), "recorded an event during a graph task update");
+        trace(Call::Record(event, stream));
+        let mut events = EVENT_STREAMS.lock().unwrap();
+        if let Some(previous) = events.get(&event) {
+            assert!(!PENDING_STREAMS.lock().unwrap().contains(previous), "re-recorded an unfinished event");
+        }
+        events.insert(event, stream);
+        0
+    }
+    pub fn hold_stream(stream: u64) {
+        PENDING_STREAMS.lock().unwrap().insert(stream);
+    }
+    pub fn complete_stream(stream: u64) {
+        PENDING_STREAMS.lock().unwrap().remove(&stream);
+    }
+    pub fn begin_task_update(stream: u64) {
+        assert!(UPDATING_STREAMS.lock().unwrap().insert(stream));
+    }
+    pub fn end_task_update(stream: u64) {
+        assert!(UPDATING_STREAMS.lock().unwrap().remove(&stream));
+    }
+    pub unsafe fn query_event_status(event: u64) -> Result<bool, i32> {
+        check_resource(event);
+        trace(Call::Query(event));
+        if FAIL_QUERY.load(Ordering::Relaxed) {
+            return Err(17);
+        }
+        let stream = EVENT_STREAMS.lock().unwrap().get(&event).copied().expect("query before event record");
+        Ok(!PENDING_STREAMS.lock().unwrap().contains(&stream))
+    }
+    pub unsafe fn rtStreamSynchronize(stream: u64) -> i32 { check_resource(stream); trace(Call::StreamSync(stream)); 0 }
+    pub unsafe fn rtDeviceSynchronize() -> i32 { trace(Call::DeviceSync); 0 }
+    pub unsafe fn rtEventElapsedTime(out: *mut f32, first: u64,last:u64) -> usize { check_resource(first); check_resource(last); trace(Call::Elapsed(first,last)); unsafe { *out = f32::from_bits(ELAPSED_BITS.load(Ordering::Relaxed)); } 0 }
+    std::thread_local! { static CONTEXT: std::cell::Cell<u64> = const { std::cell::Cell::new(DEFAULT_CONTEXT) }; }
     pub fn set_context(context: u64) { CONTEXT.set(context); }
+    pub unsafe fn rtCtxSetCurrent(context: u64) -> i32 { set_context(context); 0 }
     pub unsafe fn rtCtxGetCurrent(out: *mut u64) -> i32 { unsafe { *out = CONTEXT.get() }; 0 }
     pub unsafe fn rtGetDevicePhyIdByIndex(logical: u32, out: *mut u32) -> i32 {
         if logical > 1 { return 107001; }
@@ -104,5 +153,5 @@ pub mod externed_api {
     pub fn current_device() -> i32 { DEVICE.get() }
     pub unsafe fn rtSetDevice(device: i32) -> i32 { DEVICE.set(device); 0 }
     pub unsafe fn rtGetDevice(out: *mut i32) -> i32 { unsafe { *out=DEVICE.get(); } 0 }
-    pub unsafe fn rtStreamGetCaptureInfo(stream: u64, status: *mut u32,_: *mut u64) -> i32 { trace(Call::Capture(stream)); unsafe { *status=CAPTURE_STATUS.load(Ordering::Relaxed); } if FAILURE_STAGE.load(Ordering::Relaxed)==2 {17} else {0} }
+    pub unsafe fn rtStreamGetCaptureInfo(stream: u64, status: *mut u32,_: *mut u64) -> i32 { trace(Call::Capture(stream)); unsafe { *status=CAPTURE_STATUS.load(Ordering::Relaxed); } 0 }
 }

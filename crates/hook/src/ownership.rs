@@ -8,6 +8,8 @@ use std::collections::HashMap;
 use std::ffi::{CStr, c_void};
 use std::sync::{Mutex, MutexGuard};
 
+use limiter::worker::SchedulerClient;
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) struct Owner {
     pub device: i32,
@@ -85,6 +87,21 @@ fn records() -> MutexGuard<'static, Records> {
         .get_or_init(std::process::id(), || Mutex::new(Records::default()))
         .lock()
         .unwrap_or_else(|_| crate::spatial::fatal("CANN ownership lock is poisoned"))
+}
+
+fn pause_measurement(clients: &[&'static SchedulerClient]) -> Vec<MutexGuard<'static, ()>> {
+    clients
+        .iter()
+        .copied()
+        .map(SchedulerClient::pause_measurement)
+        .collect()
+}
+
+pub(crate) fn pause_device_measurement(device: i32) -> Vec<MutexGuard<'static, ()>> {
+    if NATIVE_DEPTH.with(Cell::get) != 0 {
+        return Vec::new();
+    }
+    pause_measurement(&crate::measurement_clients(Some(device)))
 }
 
 unsafe fn symbol<T: Copy>(name: &CStr) -> T {
@@ -251,8 +268,7 @@ fn destroyed_context(context: *mut c_void, before: Option<ContextRecord>) {
     }
 }
 
-// ACL may delegate to the exported runtime API. Only the outer lifecycle call
-// records its returned handle; no bookkeeping mutex is held across native code.
+// Only the outer lifecycle call records a handle when ACL delegates to the runtime API.
 #[unsafe(no_mangle)]
 unsafe extern "C" fn aclrtCreateStream(stream: *mut *mut c_void) -> i32 {
     let real: unsafe extern "C" fn(*mut *mut c_void) -> i32 =
@@ -300,9 +316,18 @@ macro_rules! destroy_stream {
             let real: unsafe extern "C" fn(*mut c_void) -> i32 = unsafe { symbol($symbol) };
             let (_guard, outer) = NativeGuard::enter();
             let before = outer.then(|| stream_record(stream)).flatten();
+            let clients = if outer {
+                crate::measurement_clients(before.map(|record| record.owner.device))
+            } else {
+                Vec::new()
+            };
+            let _measurement = pause_measurement(&clients);
             let rc = unsafe { real(stream) };
             if rc == 0 && outer {
                 destroyed_stream(stream, before);
+                for client in clients {
+                    client.retire_stream(stream as u64);
+                }
             }
             rc
         }
@@ -330,6 +355,12 @@ macro_rules! destroy_context {
             let real: unsafe extern "C" fn(*mut c_void) -> i32 = unsafe { symbol($symbol) };
             let (_guard, outer) = NativeGuard::enter();
             let before = outer.then(|| context_record(context)).flatten();
+            let clients = if outer {
+                crate::measurement_clients(before.map(|record| record.device))
+            } else {
+                Vec::new()
+            };
+            let _measurement = pause_measurement(&clients);
             let rc = unsafe { real(context) };
             if rc == 0 && outer {
                 destroyed_context(context, before);

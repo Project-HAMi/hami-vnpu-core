@@ -28,6 +28,7 @@ impl<T> RwLock<T> {
     pub fn new(value: T) -> Self { Self(std::sync::RwLock::new(value)) }
     pub fn read(&self) -> LockResult<RwLockReadGuard<'_, T>> { self.0.read() }
     pub fn try_read(&self) -> TryLockResult<RwLockReadGuard<'_, T>> { self.0.try_read() }
+    pub fn try_write(&self) -> TryLockResult<RwLockWriteGuard<'_, T>> { self.0.try_write() }
     pub fn write(&self) -> LockResult<WriteGuard<'_, T>> {
         match self.0.write() {
             Ok(guard) => Ok(WriteGuard(Some(guard))),

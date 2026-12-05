@@ -1,4 +1,6 @@
 #![allow(non_snake_case)]
+use std::ffi::c_void;
+
 use limiter::externed_api::{RT_ERROR_MEMORY_ALLOCATION, RT_ERROR_NONE};
 use limiter::worker::AllocationKind;
 
@@ -12,18 +14,19 @@ pub extern "C" fn rtAicpuKernelLaunchExWithArgs(
     stm: u64,
     flags: u32,
 ) -> u64 {
-    crate::host_args::admit_legacy_launch(stm);
-    passthrough!(
-        "rtAicpuKernelLaunchExWithArgs",
-        (u32, u64, u32, u64, u64, u64, u32),
-        kernelType,
-        opName,
-        blockDim,
-        argsInfo,
-        smDesc,
-        stm,
-        flags
-    )
+    crate::host_args::submit_legacy_launch(stm, || {
+        passthrough!(
+            "rtAicpuKernelLaunchExWithArgs",
+            (u32, u64, u32, u64, u64, u64, u32),
+            kernelType,
+            opName,
+            blockDim,
+            argsInfo,
+            smDesc,
+            stm,
+            flags
+        )
+    })
 }
 
 #[unsafe(no_mangle)]
@@ -35,17 +38,18 @@ pub extern "C" fn rtAicpuKernelLaunchWithFlag(
     stm: u64,
     flags: u32,
 ) -> u64 {
-    crate::host_args::admit_legacy_launch(stm);
-    passthrough!(
-        "rtAicpuKernelLaunchWithFlag",
-        (u64, u32, u64, u64, u64, u32),
-        launchNames,
-        blockDim,
-        argsInfo,
-        smDesc,
-        stm,
-        flags
-    )
+    crate::host_args::submit_legacy_launch(stm, || {
+        passthrough!(
+            "rtAicpuKernelLaunchWithFlag",
+            (u64, u32, u64, u64, u64, u32),
+            launchNames,
+            blockDim,
+            argsInfo,
+            smDesc,
+            stm,
+            flags
+        )
+    })
 }
 
 #[unsafe(no_mangle)]
@@ -58,18 +62,19 @@ pub extern "C" fn rtKernelLaunchWithFlagV2(
     flags: u32,
     cfgInfo: u64,
 ) -> u64 {
-    crate::host_args::admit_legacy_launch(stm);
-    passthrough!(
-        "rtKernelLaunchWithFlagV2",
-        (u64, u32, u64, u64, u64, u32, u64),
-        stubFunc,
-        blockDim,
-        argsInfo,
-        smDesc,
-        stm,
-        flags,
-        cfgInfo
-    )
+    crate::host_args::submit_legacy_launch(stm, || {
+        passthrough!(
+            "rtKernelLaunchWithFlagV2",
+            (u64, u32, u64, u64, u64, u32, u64),
+            stubFunc,
+            blockDim,
+            argsInfo,
+            smDesc,
+            stm,
+            flags,
+            cfgInfo
+        )
+    })
 }
 
 #[unsafe(no_mangle)]
@@ -82,24 +87,84 @@ pub extern "C" fn rtKernelLaunchWithHandleV2(
     stm: u64,
     cfgInfo: u64,
 ) -> u64 {
-    crate::host_args::admit_legacy_launch(stm);
-    passthrough!(
-        "rtKernelLaunchWithHandleV2",
-        (u64, u64, u32, u64, u64, u64, u64),
-        handle,
-        tilingKey,
-        blockDim,
-        argsInfo,
-        smDesc,
-        stm,
-        cfgInfo
-    )
+    crate::host_args::submit_legacy_launch(stm, || {
+        passthrough!(
+            "rtKernelLaunchWithHandleV2",
+            (u64, u64, u32, u64, u64, u64, u64),
+            handle,
+            tilingKey,
+            blockDim,
+            argsInfo,
+            smDesc,
+            stm,
+            cfgInfo
+        )
+    })
 }
 
 #[unsafe(no_mangle)]
 pub extern "C" fn rtModelExecute(mdl: u64, stm: u64, flag: u32) -> u64 {
-    crate::host_args::admit_legacy_launch(stm);
-    passthrough!("rtModelExecute", (u64, u64, u32), mdl, stm, flag)
+    crate::host_args::submit_legacy_launch(stm, || {
+        passthrough!("rtModelExecute", (u64, u64, u32), mdl, stm, flag)
+    })
+}
+
+#[unsafe(no_mangle)]
+/// # Safety
+/// The model and stream must satisfy the CANN graph replay contract.
+pub unsafe extern "C" fn aclmdlRIExecuteAsync(model: *mut c_void, stream: *mut c_void) -> i32 {
+    crate::host_args::submit_acl_launch(
+        stream as u64,
+        || true,
+        || passthrough!("aclmdlRIExecuteAsync", (*mut c_void, *mut c_void) -> i32, -1; model, stream),
+    )
+}
+
+#[unsafe(no_mangle)]
+/// # Safety
+/// The stream and task group must satisfy the CANN task update contract.
+pub unsafe extern "C" fn aclmdlRICaptureTaskUpdateBegin(
+    stream: *mut c_void,
+    group: *mut c_void,
+) -> i32 {
+    crate::host_args::submit_graph_update(
+        stream as u64,
+        true,
+        || passthrough!("aclmdlRICaptureTaskUpdateBegin", (*mut c_void, *mut c_void) -> i32, -1; stream, group),
+    )
+}
+
+#[unsafe(no_mangle)]
+/// # Safety
+/// The stream must satisfy the CANN task update contract.
+pub unsafe extern "C" fn aclmdlRICaptureTaskUpdateEnd(stream: *mut c_void) -> i32 {
+    crate::host_args::submit_graph_update(
+        stream as u64,
+        false,
+        || passthrough!("aclmdlRICaptureTaskUpdateEnd", (*mut c_void) -> i32, -1; stream),
+    )
+}
+
+#[unsafe(no_mangle)]
+/// # Safety
+/// The stream and task group must satisfy the CANN task update contract.
+pub unsafe extern "C" fn rtsStreamBeginTaskUpdate(stream: *mut c_void, group: *mut c_void) -> i32 {
+    crate::host_args::submit_graph_update(
+        stream as u64,
+        true,
+        || passthrough!("rtsStreamBeginTaskUpdate", (*mut c_void, *mut c_void) -> i32, -1; stream, group),
+    )
+}
+
+#[unsafe(no_mangle)]
+/// # Safety
+/// The stream must satisfy the CANN task update contract.
+pub unsafe extern "C" fn rtsStreamEndTaskUpdate(stream: *mut c_void) -> i32 {
+    crate::host_args::submit_graph_update(
+        stream as u64,
+        false,
+        || passthrough!("rtsStreamEndTaskUpdate", (*mut c_void) -> i32, -1; stream),
+    )
 }
 
 #[unsafe(no_mangle)]
