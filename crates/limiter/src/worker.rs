@@ -906,7 +906,9 @@ impl SchedulerClient {
         }
         let user_stream = stream();
         let update_active = |updates: &HashMap<StreamIdentity, GraphUpdate>| {
-            updates.get(&user_stream).is_some_and(|update| update.active)
+            updates
+                .get(&user_stream)
+                .is_some_and(|update| update.active)
         };
         if update_active(&self.inner.graph_updates.read().unwrap()) {
             return LaunchTicket::default();
@@ -971,7 +973,11 @@ impl SchedulerClient {
                     drop(updates);
                     drop(lock);
                     if shared.state.load(Ordering::Acquire) == STATE_MEASURING {
-                        futex::wait_timeout(&shared.state, STATE_MEASURING, GRAPH_UPDATE_RECHECK_US);
+                        futex::wait_timeout(
+                            &shared.state,
+                            STATE_MEASURING,
+                            GRAPH_UPDATE_RECHECK_US,
+                        );
                     }
                 }
                 _ => {
@@ -1013,7 +1019,8 @@ impl SchedulerClient {
         lock.batch_active = true;
         lock.admitted_tokens.store(0, Ordering::Relaxed);
         lock.in_flight.store(0, Ordering::Relaxed);
-        lock.outstanding_by_stream.retain(|_, count| *count.get_mut() != 0);
+        lock.outstanding_by_stream
+            .retain(|_, count| *count.get_mut() != 0);
         lock.streams.clear();
         lock.uncertain.store(false, Ordering::Relaxed);
         lock.measurement_attempted = false;
