@@ -86,6 +86,7 @@ pub mod externed_api {
     use std::sync::atomic::{AtomicU64,Ordering};
     static OWNERS: LazyLock<Mutex<HashMap<u64, u64>>> = LazyLock::new(Mutex::default);
     static EVENT_STREAMS: LazyLock<Mutex<HashMap<u64, u64>>> = LazyLock::new(Mutex::default);
+    static EVENT_TIMESTAMPS: LazyLock<Mutex<HashMap<u64, u64>>> = LazyLock::new(Mutex::default);
     static PENDING_STREAMS: LazyLock<Mutex<HashSet<u64>>> = LazyLock::new(Mutex::default);
     static UPDATING_STREAMS: LazyLock<Mutex<HashSet<u64>>> = LazyLock::new(Mutex::default);
     fn track_resource(handle: u64) { OWNERS.lock().unwrap().insert(handle, CONTEXT.get()); }
@@ -97,10 +98,17 @@ pub mod externed_api {
     static NEXT: AtomicU64 = AtomicU64::new(100);
     pub static CAPTURE_STATUS: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
     pub static FAIL_QUERY: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+    pub static QUERY_UNAVAILABLE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
     pub static ELAPSED_BITS: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(2.5f32.to_bits());
     pub const RT_ERROR_NONE: u64 = 0;
     pub const RT_ERROR_MEMORY_ALLOCATION: u64 = 207001;
     pub const DEFAULT_CONTEXT: u64 = 901;
+    pub fn default_stream_handle(context: u64) -> u64 { 10_000 + context }
+    pub unsafe fn current_default_stream() -> Option<u64> {
+        let stream = default_stream_handle(CONTEXT.get());
+        track_resource(stream);
+        Some(stream)
+    }
     pub unsafe fn rtEventCreate(out: *mut u64) -> usize { unsafe { *out = NEXT.fetch_add(1,Ordering::Relaxed); } track_resource(unsafe { *out }); trace(Call::EventCreate(CONTEXT.get())); 0 }
     pub unsafe fn create_measurement_event(out: *mut u64) -> i32 {
         unsafe { rtEventCreate(out) as i32 }
@@ -132,6 +140,9 @@ pub mod externed_api {
     pub unsafe fn query_event_status(event: u64) -> Result<bool, i32> {
         check_resource(event);
         trace(Call::Query(event));
+        if QUERY_UNAVAILABLE.load(Ordering::Relaxed) {
+            return Err(libc::ENOSYS);
+        }
         if FAIL_QUERY.load(Ordering::Relaxed) {
             return Err(17);
         }
@@ -140,7 +151,24 @@ pub mod externed_api {
     }
     pub unsafe fn rtStreamSynchronize(stream: u64) -> i32 { check_resource(stream); trace(Call::StreamSync(stream)); 0 }
     pub unsafe fn rtDeviceSynchronize() -> i32 { trace(Call::DeviceSync); 0 }
-    pub unsafe fn rtEventElapsedTime(out: *mut f32, first: u64,last:u64) -> usize { check_resource(first); check_resource(last); trace(Call::Elapsed(first,last)); unsafe { *out = f32::from_bits(ELAPSED_BITS.load(Ordering::Relaxed)); } 0 }
+    pub fn set_event_timestamp(event: u64, timestamp: u64) {
+        EVENT_TIMESTAMPS.lock().unwrap().insert(event, timestamp);
+    }
+    pub unsafe fn event_timestamp(event: u64) -> Option<u64> {
+        check_resource(event);
+        EVENT_TIMESTAMPS.lock().unwrap().get(&event).copied()
+    }
+    pub unsafe fn rtEventElapsedTime(out: *mut f32, first: u64, last: u64) -> usize {
+        check_resource(first);
+        check_resource(last);
+        trace(Call::Elapsed(first, last));
+        let ms = f32::from_bits(ELAPSED_BITS.load(Ordering::Relaxed));
+        let mut timestamps = EVENT_TIMESTAMPS.lock().unwrap();
+        let start = *timestamps.entry(first).or_insert(4_000);
+        timestamps.entry(last).or_insert(start.saturating_add((ms * 1000.0) as u64));
+        unsafe { *out = ms; }
+        0
+    }
     std::thread_local! { static CONTEXT: std::cell::Cell<u64> = const { std::cell::Cell::new(DEFAULT_CONTEXT) }; }
     pub fn set_context(context: u64) { CONTEXT.set(context); }
     pub unsafe fn rtCtxSetCurrent(context: u64) -> i32 { set_context(context); 0 }

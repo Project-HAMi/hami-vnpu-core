@@ -20,6 +20,12 @@ pub mod externed_api {
     pub unsafe fn query_event_status(_: u64) -> Result<bool, i32> {
         Ok(true)
     }
+    pub unsafe fn current_default_stream() -> Option<u64> {
+        None
+    }
+    pub unsafe fn event_timestamp(_: u64) -> Option<u64> {
+        None
+    }
     pub unsafe fn rtEventElapsedTime(value: *mut f32, _: u64, _: u64) -> usize {
         unsafe { *value = 1.0 };
         0

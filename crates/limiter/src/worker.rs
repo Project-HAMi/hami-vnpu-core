@@ -24,6 +24,9 @@ use crate::shmem::{
 const SHMEM_WAIT_TIMEOUT_SECS: u64 = 10;
 const MAX_MEASURED_STREAMS: usize = 16;
 const MEASUREMENT_POLL_INTERVAL: Duration = Duration::from_micros(200);
+const EVENT_QUERY_RETRY_INTERVAL: Duration = Duration::from_millis(100);
+// A Graph update wakes waiters without changing the manager's state word.
+const GRAPH_UPDATE_RECHECK_US: u64 = 5_000;
 
 /// Atomically subtract `v` from `a`, saturating at 0 (never wraps to ~2^64 on an
 /// accounting slip). Returns true if it hit the floor, so the caller can heal.
@@ -96,6 +99,8 @@ struct InnerLock {
     generation: u32,
     admitted_tokens: AtomicU64,
     in_flight: AtomicU64,
+    // Keep unresolved submissions until they return, even after batch rollover.
+    outstanding_by_stream: HashMap<StreamIdentity, AtomicU64>,
     streams: Vec<DispatchStream>,
     uncertain: AtomicBool,
     measurement_attempted: bool,
@@ -104,8 +109,26 @@ struct InnerLock {
 
 #[derive(Debug)]
 struct DispatchStream {
-    handle: u64,
+    stream: StreamIdentity,
     submitted: AtomicBool,
+}
+
+#[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
+pub struct StreamIdentity {
+    handle: u64,
+    generation: u64,
+}
+
+impl StreamIdentity {
+    pub const fn new(handle: u64, generation: u64) -> Self {
+        Self { handle, generation }
+    }
+}
+
+impl From<u64> for StreamIdentity {
+    fn from(handle: u64) -> Self {
+        Self::new(handle, 0)
+    }
 }
 
 #[derive(Debug)]
@@ -124,7 +147,7 @@ struct BatchId {
 enum Measurement {
     #[default]
     Available,
-    Started(BatchId, u64),
+    Started(BatchId, StreamIdentity),
     Pending(PendingMeasurement),
     Inspecting,
     Unavailable,
@@ -137,12 +160,14 @@ struct PendingMeasurement {
     events: Vec<u64>,
     timed_tail: Option<u64>,
     can_report: bool,
+    retry_query_at: Option<Instant>,
 }
 
 #[derive(Default)]
 #[must_use = "complete the ticket after the native launch returns"]
 pub struct LaunchTicket {
-    dispatch: Option<(Arc<ContextTiming>, BatchId, Option<usize>)>,
+    submission: Option<(Arc<ContextTiming>, StreamIdentity)>,
+    dispatch: Option<(BatchId, Option<usize>)>,
 }
 
 impl LaunchTicket {
@@ -151,11 +176,12 @@ impl LaunchTicket {
     }
 
     fn finish(&mut self, success: bool) {
-        let Some((timing, batch, stream)) = self.dispatch.take() else {
+        let Some((timing, identity)) = self.submission.take() else {
             return;
         };
         let lock = timing.lock.read().unwrap();
-        if lock.batch_active
+        if let Some((batch, stream)) = self.dispatch.take()
+            && lock.batch_active
             && lock.current_batch_id == batch.number
             && lock.generation == batch.generation
         {
@@ -168,6 +194,7 @@ impl LaunchTicket {
             }
             lock.in_flight.fetch_sub(1, Ordering::AcqRel);
         }
+        lock.outstanding_by_stream[&identity].fetch_sub(1, Ordering::Relaxed);
     }
 }
 
@@ -438,7 +465,7 @@ struct SchedulerClientInner {
     contexts: Mutex<HashMap<u64, Arc<ContextTiming>>>,
     collector: OnceLock<thread::Thread>,
     measurement_lifecycle: Mutex<()>,
-    graph_updates: std::sync::RwLock<HashMap<u64, GraphUpdate>>,
+    graph_updates: std::sync::RwLock<HashMap<StreamIdentity, GraphUpdate>>,
     hbm_handle_map: Mutex<HashMap<(AllocationKind, u64), Arc<HbmAllocationRecord>>>,
     /// True for the no-op stub (no shmem / no manager). All limit checks are
     /// short-circuited so the worker never blocks on the state futex.
@@ -650,14 +677,14 @@ impl SchedulerClient {
         self.inner.measurement_lifecycle.lock().unwrap()
     }
 
-    pub fn retire_stream(&self, stream: u64) {
+    pub fn retire_stream(&self, stream: StreamIdentity) {
         if !self.inner.sched_policy.is_time_sliced() {
             return;
         }
         self.inner.graph_updates.write().unwrap().remove(&stream);
         for timing in self.inner.contexts.lock().unwrap().values() {
             let lock = timing.lock.read().unwrap();
-            if lock.batch_active && lock.streams.iter().any(|entry| entry.handle == stream) {
+            if lock.batch_active && lock.streams.iter().any(|entry| entry.stream == stream) {
                 lock.uncertain.store(true, Ordering::Release);
             }
         }
@@ -666,13 +693,14 @@ impl SchedulerClient {
     /// Graph updates replace recorded tasks and use the normal admission path only on replay.
     pub fn graph_task_update(
         &self,
-        stream: u64,
+        stream: impl FnOnce() -> StreamIdentity,
         start: bool,
         operation: impl FnOnce() -> i32,
     ) -> i32 {
         if self.inner.is_stub || !self.inner.sched_policy.is_time_sliced() {
             return operation();
         }
+        let stream = stream();
         let mut updates = self.inner.graph_updates.write().unwrap();
         let result = operation();
         if start && result == 0 {
@@ -685,6 +713,8 @@ impl SchedulerClient {
                     active: true,
                 },
             );
+            drop(updates);
+            futex::wake_all(&self.inner.shmem.state);
         } else if !start && result == 0 {
             updates.remove(&stream);
         } else if !start && let Some(update) = updates.get_mut(&stream) {
@@ -807,7 +837,7 @@ impl SchedulerClient {
     #[allow(dead_code)]
     fn try_same_stream_token(&self, user_stream: u64) -> bool {
         let timing = self.context_timing(Self::current_context());
-        let ticket = self.try_context_stream_token(&timing, user_stream);
+        let ticket = self.try_context_stream_token(&timing, user_stream.into());
         let admitted = ticket.is_some();
         if let Some(ticket) = ticket {
             ticket.complete(true);
@@ -818,21 +848,26 @@ impl SchedulerClient {
     fn try_context_stream_token(
         &self,
         timing: &Arc<ContextTiming>,
-        user_stream: u64,
+        user_stream: StreamIdentity,
     ) -> Option<LaunchTicket> {
         let lock = timing.lock.try_read().ok()?;
         let batch = self.batch_id();
         let stream = lock
             .streams
             .iter()
-            .position(|known| known.handle == user_stream)?;
+            .position(|known| known.stream == user_stream)?;
         if !timing.retired.load(Ordering::Acquire)
             && lock.batch_active
             && lock.current_batch_id == batch.number
             && lock.generation == batch.generation
             && self.try_consume_one_token(batch.number)
         {
-            return Some(Self::launch_ticket(timing, &lock, batch, Some(stream)));
+            return Some(Self::launch_ticket(
+                timing,
+                &lock,
+                user_stream,
+                Some((batch, Some(stream))),
+            ));
         }
         None
     }
@@ -847,40 +882,47 @@ impl SchedulerClient {
     fn launch_ticket(
         timing: &Arc<ContextTiming>,
         lock: &InnerLock,
-        batch: BatchId,
-        stream: Option<usize>,
+        identity: StreamIdentity,
+        dispatch: Option<(BatchId, Option<usize>)>,
     ) -> LaunchTicket {
-        lock.admitted_tokens.fetch_add(1, Ordering::Relaxed);
-        lock.in_flight.fetch_add(1, Ordering::Relaxed);
+        if dispatch.is_some() {
+            lock.admitted_tokens.fetch_add(1, Ordering::Relaxed);
+            lock.in_flight.fetch_add(1, Ordering::Relaxed);
+        }
+        lock.outstanding_by_stream[&identity].fetch_add(1, Ordering::Relaxed);
         LaunchTicket {
-            dispatch: Some((timing.clone(), batch, stream)),
+            submission: Some((timing.clone(), identity)),
+            dispatch,
         }
     }
 
     pub fn wait_for_token(&self, user_stream: u64) -> LaunchTicket {
+        self.wait_for_stream_token(|| user_stream.into())
+    }
+
+    pub fn wait_for_stream_token(&self, stream: impl FnOnce() -> StreamIdentity) -> LaunchTicket {
         if self.inner.is_stub || !self.inner.sched_policy.is_time_sliced() {
             return LaunchTicket::default();
         }
-        if self
-            .inner
-            .graph_updates
-            .read()
-            .unwrap()
-            .get(&user_stream)
-            .is_some_and(|update| update.active)
-        {
+        let user_stream = stream();
+        let update_active = |updates: &HashMap<StreamIdentity, GraphUpdate>| {
+            updates.get(&user_stream).is_some_and(|update| update.active)
+        };
+        if update_active(&self.inner.graph_updates.read().unwrap()) {
             return LaunchTicket::default();
         }
 
         let timing = self.context_timing(Self::current_context());
-        if let Some(ticket) = self.try_context_stream_token(&timing, user_stream) {
-            return ticket;
-        }
-
-        let wait_start = Instant::now();
-        if self.try_idle_overdraft(false) {
-            return LaunchTicket::default();
-        }
+        let wait_start = {
+            let updates = self.inner.graph_updates.read().unwrap();
+            if update_active(&updates) {
+                return LaunchTicket::default();
+            }
+            if let Some(ticket) = self.try_context_stream_token(&timing, user_stream) {
+                return ticket;
+            }
+            Instant::now()
+        };
 
         let shared = self.inner.shmem;
         loop {
@@ -889,11 +931,16 @@ impl SchedulerClient {
                 !timing.retired.load(Ordering::Acquire),
                 "submission uses a destroyed context"
             );
+            let updates = self.inner.graph_updates.read().unwrap();
+            if update_active(&updates) {
+                return LaunchTicket::default();
+            }
             let state = shared.state.load(Ordering::Acquire);
             let batch = self.batch_id();
 
             match state {
                 STATE_RUNNING if self.try_consume_one_token(batch.number) => {
+                    drop(updates);
                     if !lock.batch_active
                         || lock.current_batch_id != batch.number
                         || lock.generation != batch.generation
@@ -904,24 +951,27 @@ impl SchedulerClient {
                     let mut stream = lock
                         .streams
                         .iter()
-                        .position(|known| known.handle == user_stream);
+                        .position(|known| known.stream == user_stream);
                     if stream.is_none() && lock.streams.len() < MAX_MEASURED_STREAMS {
                         stream = Some(lock.streams.len());
                         lock.streams.push(DispatchStream {
-                            handle: user_stream,
+                            stream: user_stream,
                             submitted: AtomicBool::new(false),
                         });
                     }
-                    return Self::launch_ticket(&timing, &lock, batch, stream);
+                    lock.outstanding_by_stream.entry(user_stream).or_default();
+                    return Self::launch_ticket(&timing, &lock, user_stream, Some((batch, stream)));
                 }
                 STATE_RUNNING => {
+                    drop(updates);
                     drop(lock);
                     thread::yield_now();
                 }
                 STATE_MEASURING => {
+                    drop(updates);
                     drop(lock);
                     if shared.state.load(Ordering::Acquire) == STATE_MEASURING {
-                        futex::wait(&shared.state, STATE_MEASURING);
+                        futex::wait_timeout(&shared.state, STATE_MEASURING, GRAPH_UPDATE_RECHECK_US);
                     }
                 }
                 _ => {
@@ -929,22 +979,21 @@ impl SchedulerClient {
                     let timed_out = wait_start.elapsed().as_micros()
                         >= shared.overdraft_timeout_us.load(Ordering::Relaxed) as u128;
                     if limit > 0 && self.try_idle_overdraft(timed_out) {
-                        return LaunchTicket::default();
+                        lock.outstanding_by_stream.entry(user_stream).or_default();
+                        return Self::launch_ticket(&timing, &lock, user_stream, None);
                     }
+                    drop(updates);
                     drop(lock);
                     if shared.state.load(Ordering::Acquire) == STATE_IDLE {
-                        if limit > 0 {
-                            futex::wait_timeout(
-                                &shared.state,
-                                STATE_IDLE,
-                                shared
-                                    .overdraft_poll_interval_us
-                                    .load(Ordering::Relaxed)
-                                    .max(1),
-                            );
+                        let interval_us = if limit > 0 {
+                            shared
+                                .overdraft_poll_interval_us
+                                .load(Ordering::Relaxed)
+                                .clamp(1, GRAPH_UPDATE_RECHECK_US)
                         } else {
-                            futex::wait(&shared.state, STATE_IDLE);
-                        }
+                            GRAPH_UPDATE_RECHECK_US
+                        };
+                        futex::wait_timeout(&shared.state, STATE_IDLE, interval_us);
                     }
                 }
             }
@@ -956,7 +1005,7 @@ impl SchedulerClient {
         timing: &ContextTiming,
         lock: &mut InnerLock,
         batch: BatchId,
-        stream: u64,
+        stream: StreamIdentity,
     ) {
         let shared = self.inner.shmem;
         lock.current_batch_id = batch.number;
@@ -964,16 +1013,15 @@ impl SchedulerClient {
         lock.batch_active = true;
         lock.admitted_tokens.store(0, Ordering::Relaxed);
         lock.in_flight.store(0, Ordering::Relaxed);
+        lock.outstanding_by_stream.retain(|_, count| *count.get_mut() != 0);
         lock.streams.clear();
         lock.uncertain.store(false, Ordering::Relaxed);
         lock.measurement_attempted = false;
         shared.measurement_started_us[timing.my_slot_idx].store(0, Ordering::Relaxed);
-        shared.reports[timing.my_slot_idx]
-            .cpu_start_us
-            .store(get_time_us(), Ordering::Relaxed);
         shared.active_workers.fetch_add(1, Ordering::Release);
 
         if timing.start_event != 0
+            && !lock.outstanding_by_stream.contains_key(&stream)
             && matches!(lock.measurement, Measurement::Available)
             && self.record_measurement_event(timing.start_event, stream)
         {
@@ -1057,6 +1105,12 @@ impl SchedulerClient {
                 && !lock.measurement_attempted
                 && lock.in_flight.load(Ordering::Acquire) == 0;
             match std::mem::replace(&mut lock.measurement, Measurement::Inspecting) {
+                Measurement::Pending(pending)
+                    if pending.retry_query_at.is_some_and(|at| Instant::now() < at) =>
+                {
+                    lock.measurement = Measurement::Pending(pending);
+                    return false;
+                }
                 Measurement::Pending(pending) => pending,
                 Measurement::Started(started, _) if started != batch || state == STATE_IDLE => {
                     PendingMeasurement {
@@ -1064,6 +1118,7 @@ impl SchedulerClient {
                         events: vec![timing.start_event],
                         timed_tail: None,
                         can_report: false,
+                        retry_query_at: None,
                     }
                 }
                 measurement if can_close => {
@@ -1078,7 +1133,7 @@ impl SchedulerClient {
                         lock.streams
                             .iter()
                             .filter(|stream| stream.submitted.load(Ordering::Relaxed))
-                            .map(|stream| stream.handle)
+                            .map(|stream| stream.stream)
                             .collect()
                     };
                     self.inner.shmem.measurement_started_us[timing.my_slot_idx]
@@ -1105,8 +1160,8 @@ impl SchedulerClient {
         context: u64,
         timing: &ContextTiming,
         batch: BatchId,
-        start: Option<u64>,
-        streams: Vec<u64>,
+        start: Option<StreamIdentity>,
+        streams: Vec<StreamIdentity>,
     ) -> bool {
         if context == 0 || check_rts!(unsafe { rtCtxSetCurrent(context) }) != 0 {
             timing.lock.write().unwrap().measurement = Measurement::Unavailable;
@@ -1117,6 +1172,7 @@ impl SchedulerClient {
             events: start.map(|_| timing.start_event).into_iter().collect(),
             timed_tail: None,
             can_report: false,
+            retry_query_at: None,
         };
         if !streams.is_empty() && self.is_measuring(batch) {
             let mut tails = timing.tail_events.lock().unwrap();
@@ -1145,12 +1201,20 @@ impl SchedulerClient {
         self.finish_measurement(timing, pending)
     }
 
-    fn record_measurement_event(&self, event: u64, stream: u64) -> bool {
+    fn record_measurement_event(&self, event: u64, requested: StreamIdentity) -> bool {
+        let stream = if requested.handle == 0 {
+            let Some(default) = (unsafe { current_default_stream() }) else {
+                return false;
+            };
+            default
+        } else {
+            requested.handle
+        };
         let updates = self.inner.graph_updates.read().unwrap();
         let mut status = 0;
         let mut model = 0;
-        stream != 0
-            && !updates.contains_key(&stream)
+        !updates.contains_key(&requested)
+            && (stream == requested.handle || !updates.keys().any(|update| update.handle == stream))
             && check_rts!(unsafe { rtStreamGetCaptureInfo(stream, &mut status, &mut model) }) == 0
             && status == 0
             && check_rts!(unsafe { rtEventRecord(event, stream) }) == 0
@@ -1161,13 +1225,18 @@ impl SchedulerClient {
             && self.batch_id() == batch
     }
 
-    fn finish_measurement(&self, timing: &ContextTiming, pending: PendingMeasurement) -> bool {
+    fn finish_measurement(&self, timing: &ContextTiming, mut pending: PendingMeasurement) -> bool {
         for &event in &pending.events {
             match unsafe { query_event_status(event) } {
                 Ok(true) => continue,
                 Ok(false) => {
                     timing.lock.write().unwrap().measurement = Measurement::Pending(pending);
                     return true;
+                }
+                Err(libc::ENOSYS) => {
+                    pending.retry_query_at = Some(Instant::now() + EVENT_QUERY_RETRY_INTERVAL);
+                    timing.lock.write().unwrap().measurement = Measurement::Pending(pending);
+                    return false;
                 }
                 Err(code) => {
                     warn!("[Limiter] cannot query NPU timing event: {code}");
@@ -1177,18 +1246,22 @@ impl SchedulerClient {
             }
         }
 
-        let duration_us = if pending.can_report && self.is_measuring(pending.batch) {
+        let interval = if pending.can_report && self.is_measuring(pending.batch) {
             let measured = pending
                 .timed_tail
-                .and_then(|tail| Self::elapsed_time(timing.start_event, tail))
-                .unwrap_or(0);
+                .and_then(|tail| Self::measured_interval(timing.start_event, tail))
+                .filter(|(start, _)| {
+                    *start != shmem::REPORT_ELAPSED_ONLY
+                        || self.inner.shmem.active_workers.load(Ordering::Acquire) == 1
+                })
+                .unwrap_or((0, 0));
             Some(measured)
         } else {
             None
         };
         let mut lock = timing.lock.write().unwrap();
         lock.measurement = Measurement::Available;
-        if let Some(duration_us) = duration_us
+        if let Some((start_us, duration_us)) = interval
             && self.is_measuring(pending.batch)
             && lock.batch_active
             && lock.generation == pending.batch.generation
@@ -1197,6 +1270,7 @@ impl SchedulerClient {
         {
             let shared = self.inner.shmem;
             let slot = &shared.reports[timing.my_slot_idx];
+            slot.cpu_start_us.store(start_us, Ordering::Relaxed);
             slot.duration_us.store(duration_us, Ordering::Relaxed);
             shared.admitted_tokens[timing.my_slot_idx].store(
                 lock.admitted_tokens.load(Ordering::Relaxed),
@@ -1207,6 +1281,20 @@ impl SchedulerClient {
             lock.batch_active = false;
         }
         true
+    }
+
+    fn measured_interval(start: u64, tail: u64) -> Option<(u64, u64)> {
+        let elapsed_us = Self::elapsed_time(start, tail)?;
+        if let Some(start_us) = unsafe { event_timestamp(start) }
+            && let Some(end_us) = unsafe { event_timestamp(tail) }
+            && end_us & shmem::REPORT_CLOCK_MASK == 0
+            && let Some(duration_us) = end_us.checked_sub(start_us)
+            && duration_us > 0
+            && duration_us.abs_diff(elapsed_us) <= 2
+        {
+            return Some((shmem::REPORT_DEVICE_CLOCK | start_us, duration_us));
+        }
+        Some((shmem::REPORT_ELAPSED_ONLY, elapsed_us))
     }
 
     fn elapsed_time(start: u64, tail: u64) -> Option<u64> {

@@ -47,6 +47,14 @@ SPATIAL_APIS = ACL_HOOKS | {
 # runtime does not export. Their interceptors are only used when native callers
 # use that variant; they are not hard-linked requirements of libvnpu.
 OPTIONAL_RUNTIME_APIS = {"rtStreamCreateWithConfig"}
+GRAPH_HOOKS = {
+    "aclmdlRIExecuteAsync", "aclmdlRICaptureTaskUpdateBegin", "aclmdlRICaptureTaskUpdateEnd",
+    "rtsStreamBeginTaskUpdate", "rtsStreamEndTaskUpdate",
+}
+OPTIONAL_TIMING_APIS = {
+    "aclrtCreateEventExWithFlag", "aclrtQueryEventStatus", "aclrtCtxGetCurrentDefaultStream",
+    "aclrtEventGetTimestamp",
+}
 MACHINES = {"x86_64": "Advanced Micro Devices X86-64", "aarch64": "AArch64"}
 
 
@@ -150,14 +158,18 @@ def validate(args):
     eager = {"libruntime.so", "libascendcl.so", "libdcmi.so"}.intersection(needed)
     if eager:
         raise ValueError("unexpected eager SDK dependencies: " + ", ".join(sorted(eager)))
-    require_symbols(library, RUNTIME_HOOKS | ACL_HOOKS, env)
+    hook_exports = RUNTIME_HOOKS | ACL_HOOKS | GRAPH_HOOKS
+    require_symbols(library, hook_exports, env)
     require_symbols(runtime, RUNTIME_LINK_APIS | {
         "rtCtxSetCurrent", "rtStreamCreateWithFlags",
         "rtStreamDestroy", "rtStreamDestroyForce", "rtCtxCreate", "rtCtxDestroy",
         "rtDeviceReset", "rtDeviceResetEx", "rtDeviceResetWithoutTsd", "rtDeviceResetForce",
     }, env)
-    optional_runtime_missing = sorted(OPTIONAL_RUNTIME_APIS - exports(runtime, env))
-    missing_spatial = sorted(SPATIAL_APIS - exports(acl, env))
+    runtime_exports = exports(runtime, env)
+    acl_exports = exports(acl, env)
+    sdk_exports = runtime_exports | acl_exports
+    optional_runtime_missing = sorted(OPTIONAL_RUNTIME_APIS - runtime_exports)
+    missing_spatial = sorted(SPATIAL_APIS - acl_exports)
     if args.require_spatial_apis and missing_spatial:
         raise ValueError("CANN lacks spatial APIs: " + ", ".join(missing_spatial))
     require_symbols(dcmi, {"dcmi_init", "dcmi_get_card_list", "dcmi_get_device_resource_info",
@@ -171,14 +183,16 @@ def validate(args):
         "architecture": args.arch,
         "library": {"name": library.name, "sha256": sha256(library),
                     "size_bytes": library.stat().st_size, "soname": sonames[0] if sonames else None,
-                    "needed": needed, "verified_hook_exports": sorted(RUNTIME_HOOKS | ACL_HOOKS)},
+                    "needed": needed, "verified_hook_exports": sorted(hook_exports)},
         "cann": {"version": args.cann_version, "sdk_image": args.sdk_image,
                  "version_file": str(version_file) if version_file else None,
                  "version_file_sha256": sha256(version_file) if version_file else None,
                  "version_metadata": version_text,
                  "spatial_api_available": not missing_spatial,
                  "missing_spatial_apis": missing_spatial,
-                 "optional_runtime_apis_missing": optional_runtime_missing},
+                 "optional_runtime_apis_missing": optional_runtime_missing,
+                 "optional_graph_apis_missing": sorted(GRAPH_HOOKS - sdk_exports),
+                 "optional_timing_apis_missing": sorted(OPTIONAL_TIMING_APIS - sdk_exports)},
         "driver": driver_metadata,
         "sdk_libraries": {name: {"path": str(path), "sha256": sha256(path)}
                           for name, path in {"runtime": runtime, "acl": acl, "dcmi": dcmi}.items()},

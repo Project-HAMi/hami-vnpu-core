@@ -1,7 +1,7 @@
 //! Test seams around real std locks and Linux futex; production expressions
 //! remain unchanged. Each case runs in its own process to isolate the flags.
 use std::ops::{Deref, DerefMut};
-use std::sync::{LockResult, PoisonError, RwLockReadGuard, RwLockWriteGuard, TryLockResult};
+use std::sync::{Barrier, LockResult, PoisonError, RwLockReadGuard, RwLockWriteGuard, TryLockResult};
 use std::sync::atomic::{AtomicBool, AtomicI32, AtomicU64, Ordering};
 use crate::shmem::{LocalContainerShmem, STATE_RUNNING};
 
@@ -11,6 +11,7 @@ pub static CHANGE_BEFORE_SYSCALL: AtomicBool = AtomicBool::new(false);
 pub static WAIT_CALLS: AtomicU64 = AtomicU64::new(0);
 pub static WAIT_ERRNO: AtomicI32 = AtomicI32::new(-1);
 pub static WAIT_TID: AtomicI32 = AtomicI32::new(0);
+pub static WAIT_BARRIERS: std::sync::OnceLock<(Barrier, Barrier)> = std::sync::OnceLock::new();
 pub static WRITE_UNLOCKS: AtomicU64 = AtomicU64::new(0);
 
 pub fn publish_next_batch() {
@@ -53,13 +54,23 @@ impl<T> Drop for WriteGuard<'_, T> {
 }
 
 pub mod futex {
-    pub use crate::raw_futex::{wake, wake_all, wait_timeout};
+    pub use crate::raw_futex::{wake, wake_all};
     use super::*;
-    pub fn wait(atom: &std::sync::atomic::AtomicU32, expected: u32) {
-        WAIT_CALLS.fetch_add(1, Ordering::Relaxed);
+    fn observe_wait(wait: impl FnOnce()) {
+        let first = WAIT_CALLS.fetch_add(1, Ordering::Relaxed) == 0;
         WAIT_TID.store(unsafe { libc::syscall(libc::SYS_gettid) } as i32, Ordering::Release);
         if CHANGE_BEFORE_SYSCALL.swap(false, Ordering::AcqRel) { publish_next_batch(); }
-        crate::raw_futex::wait(atom, expected);
+        if first && let Some((reached, resume)) = WAIT_BARRIERS.get() {
+            reached.wait();
+            resume.wait();
+        }
+        wait();
         WAIT_ERRNO.store(std::io::Error::last_os_error().raw_os_error().unwrap_or(0), Ordering::Release);
+    }
+    pub fn wait(atom: &std::sync::atomic::AtomicU32, expected: u32) {
+        observe_wait(|| crate::raw_futex::wait(atom, expected));
+    }
+    pub fn wait_timeout(atom: &std::sync::atomic::AtomicU32, expected: u32, timeout_us: u64) {
+        observe_wait(|| crate::raw_futex::wait_timeout(atom, expected, timeout_us));
     }
 }

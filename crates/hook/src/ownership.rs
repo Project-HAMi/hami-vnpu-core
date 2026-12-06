@@ -8,7 +8,7 @@ use std::collections::HashMap;
 use std::ffi::{CStr, c_void};
 use std::sync::{Mutex, MutexGuard};
 
-use limiter::worker::SchedulerClient;
+use limiter::worker::{SchedulerClient, StreamIdentity};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) struct Owner {
@@ -186,6 +186,25 @@ fn stream_record(stream: *mut c_void) -> Option<StreamRecord> {
     records().streams.get(&(stream as usize)).copied()
 }
 
+pub(crate) fn stream_identity(handle: u64) -> StreamIdentity {
+    let handle = if handle == 0 {
+        unsafe { limiter::externed_api::current_default_stream() }.unwrap_or(0)
+    } else {
+        handle
+    };
+    let generation = if handle == 0 {
+        let mut context = 0;
+        if unsafe { limiter::externed_api::rtCtxGetCurrent(&mut context) } == 0 {
+            context
+        } else {
+            0
+        }
+    } else {
+        stream_record(handle as *mut c_void).map_or(0, |record| record.generation)
+    };
+    StreamIdentity::new(handle, generation)
+}
+
 fn destroyed_stream(stream: *mut c_void, before: Option<StreamRecord>) {
     let Some(before) = before else {
         return;
@@ -325,8 +344,12 @@ macro_rules! destroy_stream {
             let rc = unsafe { real(stream) };
             if rc == 0 && outer {
                 destroyed_stream(stream, before);
+                let identity = StreamIdentity::new(
+                    stream as u64,
+                    before.map_or(0, |record| record.generation),
+                );
                 for client in clients {
-                    client.retire_stream(stream as u64);
+                    client.retire_stream(identity);
                 }
             }
             rc

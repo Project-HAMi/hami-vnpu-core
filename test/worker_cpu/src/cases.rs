@@ -23,8 +23,13 @@ fn client(tokens: u64, active: bool) -> SchedulerClient {
                 batch_active: active,
                 current_batch_id: if active { 42 } else { 0 },
                 generation: 1,
+                outstanding_by_stream: if active {
+                    HashMap::from([(StreamIdentity::new(6, 0), AtomicU64::new(0))])
+                } else {
+                    HashMap::new()
+                },
                 streams: if active {
-                    vec![DispatchStream { handle: 6, submitted: AtomicBool::new(false) }]
+                    vec![DispatchStream { stream: StreamIdentity::new(6, 0), submitted: AtomicBool::new(false) }]
                 } else {
                     Vec::new()
                 },
@@ -97,7 +102,7 @@ fn spatial_bypasses_all_admission_states_without_borrowing_locking_or_measuremen
         assert_eq!(c.inner.shmem.overdraft_pool.snapshot(), pool);
         assert_eq!(c.inner.shmem.active_workers.load(Ordering::Acquire), 1);
         assert_eq!(c.inner.shmem.reported_count.load(Ordering::Acquire), 0);
-        assert_eq!(guard.streams.last().unwrap().handle, 6);
+        assert_eq!(guard.streams.last().unwrap().stream.handle, 6);
         assert!(calls().is_empty(), "spatial must not invoke measurement events or synchronization");
         drop(guard);
     }
@@ -216,7 +221,7 @@ fn same_stream_fast_path_succeeds_while_another_read_guard_is_held() {
     let (rx,h)=waiting_thread(c.clone(),6);
     rx.recv_timeout(Duration::from_secs(2)).expect("read fast path must not require write lock");
     assert_eq!(1,remaining(&c));assert!(calls().is_empty());
-    assert_eq!(42,guard.current_batch_id);assert_eq!(6,guard.streams.last().unwrap().handle);
+    assert_eq!(42,guard.current_batch_id);assert_eq!(6,guard.streams.last().unwrap().stream.handle);
     assert_eq!(100, c.inner.shmem.reports[0].cpu_start_us.load(Ordering::Acquire));drop(guard);h.join().unwrap();
 }
 
@@ -226,7 +231,7 @@ fn different_stream_requires_writer_and_preserves_current_batch_events() {
     let (rx,h)=waiting_thread(c.clone(),7);
     assert!(rx.recv_timeout(Duration::from_millis(50)).is_err());assert_eq!(2,remaining(&c));
     drop(guard);rx.recv_timeout(Duration::from_secs(2)).unwrap();h.join().unwrap();
-    assert_eq!(1,remaining(&c));assert_eq!(7,timing(&c).lock.read().unwrap().streams.last().unwrap().handle);
+    assert_eq!(1,remaining(&c));assert_eq!(7,timing(&c).lock.read().unwrap().streams.last().unwrap().stream.handle);
     assert!(calls().is_empty());assert_eq!(1,c.inner.shmem.active_workers.load(Ordering::Acquire));
 }
 
@@ -325,7 +330,7 @@ fn pending_stream_measurement(start_running: bool) {
     let context = timing(&c);
     let lock = context.lock.read().unwrap();
     assert_eq!(lock.current_batch_id, 43);
-    assert_eq!(lock.streams.last().unwrap().handle, 7, "new stream is published after admission");
+    assert_eq!(lock.streams.last().unwrap().stream.handle, 7, "new stream is published after admission");
     assert_eq!(remaining(&c), 0);
     assert_eq!(c.inner.shmem.active_workers.load(Ordering::Acquire), 1);
 }
@@ -347,8 +352,8 @@ fn pending_stream_switch_preserves_attribution_until_woken_and_admitted() {
     c.inner.shmem.state.store(STATE_IDLE, Ordering::Release);
     observed::REGION.set(c.inner.shmem).unwrap();
     let (rx, thread) = waiting_thread(c.clone(), 7);
-    wait_until(|| observed::WAIT_CALLS.load(Ordering::Acquire) == 1);
-    let pending_stream = timing(&c).lock.read().unwrap().streams.last().unwrap().handle;
+    wait_until(|| observed::WAIT_CALLS.load(Ordering::Acquire) > 0);
+    let pending_stream = timing(&c).lock.read().unwrap().streams.last().unwrap().stream.handle;
     assert!(rx.try_recv().is_err());
     assert!(calls().is_empty());
     observed::publish_next_batch();
@@ -357,7 +362,7 @@ fn pending_stream_switch_preserves_attribution_until_woken_and_admitted() {
     assert_eq!(pending_stream, 6, "a waiting request must not change batch attribution");
     let context = timing(&c);
     let lock = context.lock.read().unwrap();
-    assert_eq!(lock.streams.last().unwrap().handle, 7);
+    assert_eq!(lock.streams.last().unwrap().stream.handle, 7);
     assert_eq!(lock.current_batch_id, 43);
     assert_eq!(remaining(&c), 0);
     assert!(calls().iter().any(|call| matches!(call, Call::Record(11, 7))));
@@ -371,11 +376,11 @@ fn waiting_writer_progresses_under_continuous_same_stream_readers() {
     })}).collect();
     wait_until(||attempts.load(Ordering::Acquire)>1000);
     let (tx,rx)=mpsc::channel();let writer={let c=c.clone();thread::spawn(move||{
-        let context=timing(&c);let mut g=context.lock.write().unwrap();g.streams.last_mut().unwrap().handle = 7;tx.send(()).unwrap();
+        let context=timing(&c);let mut g=context.lock.write().unwrap();g.streams.last_mut().unwrap().stream.handle = 7;tx.send(()).unwrap();
     })};
     let outcome=rx.recv_timeout(Duration::from_secs(2));stop.store(true,Ordering::Release);
     for h in readers {h.join().unwrap();}writer.join().unwrap();outcome.expect("writer did not progress on tested platform");
-    assert_eq!(7,timing(&c).lock.read().unwrap().streams.last().unwrap().handle);
+    assert_eq!(7,timing(&c).lock.read().unwrap().streams.last().unwrap().stream.handle);
 }
 
 #[test]
@@ -480,24 +485,30 @@ fn unchanged_idle_state_really_blocks_in_linux_futex_until_woken() {
     rx.recv_timeout(Duration::from_secs(2)).unwrap();
     thread.join().unwrap();
     assert_eq!(remaining(&c), 0);
-    assert_eq!(observed::WAIT_CALLS.load(Ordering::Acquire), 1);
+    assert!(observed::WAIT_CALLS.load(Ordering::Acquire) > 0);
     assert!(calls().iter().any(|call| matches!(call, Call::Record(11, 6))));
 }
 
 
 #[test]
-fn default_stream_without_a_tail_remains_unreported() {
+fn default_stream_reports_after_its_context_tail_completes() {
     let c = client(1, false);
+    let context = 101;
+    crate::externed_api::set_context(context);
+    let stream = crate::externed_api::default_stream_handle(context);
     submit(&c, 0);
+    let timing = c.context_timing(context);
+    crate::externed_api::hold_stream(stream);
     close_batch(&c);
-    let (rx, thread) = waiting_thread(c.clone(), 6);
-    assert!(rx.recv_timeout(Duration::from_millis(50)).is_err());
+    wait_until(|| calls().iter().any(|call| {
+        matches!(call, Call::Record(event, target) if *target == stream && *event != timing.start_event)
+    }));
     assert_eq!(c.inner.shmem.reported_count.load(Ordering::Acquire), 0);
+    crate::externed_api::complete_stream(stream);
+    wait_until(|| c.inner.shmem.reported_count.load(Ordering::Acquire) == 1);
+    assert_eq!(c.inner.shmem.reports[timing.my_slot_idx].batch_id.load(Ordering::Acquire), 42);
     assert!(calls().iter().all(|call| !matches!(call, Call::Record(_, 0))));
     assert_no_device_wait();
-    start_batch(&c, 43, 1);
-    rx.recv_timeout(Duration::from_secs(2)).unwrap();
-    thread.join().unwrap();
 }
 
 #[test]
@@ -508,6 +519,9 @@ fn capturing_stream_without_a_tail_remains_unreported() {
     close_batch(&c);
     let (rx, thread) = waiting_thread(c.clone(), 6);
     assert!(rx.recv_timeout(Duration::from_millis(50)).is_err());
+    wait_until(|| c.inner.shmem.measurement_started_us[0].load(Ordering::Acquire) != 0);
+    let context = timing(&c);
+    wait_until(|| matches!(context.lock.read().unwrap().measurement, Measurement::Available));
     assert_eq!(c.inner.shmem.reported_count.load(Ordering::Acquire), 0);
     assert!(calls().iter().all(|call| !matches!(call, Call::Record(_, 6))));
     assert_no_device_wait();
@@ -525,6 +539,45 @@ fn event_query_error_keeps_the_batch_unreported() {
     close_batch(&c);
     wait_until(|| calls().iter().any(|call| matches!(call, Call::Query(_))));
     assert_eq!(c.inner.shmem.reported_count.load(Ordering::Acquire), 0);
+    assert_no_device_wait();
+}
+
+#[test]
+fn missing_event_query_reserves_events_until_completion_can_be_known() {
+    let c = client(1, false);
+    submit(&c, 6);
+    crate::externed_api::hold_stream(6);
+    crate::externed_api::QUERY_UNAVAILABLE.store(true, Ordering::Release);
+    close_batch(&c);
+
+    let context = timing(&c);
+    wait_until(|| {
+        let measurement = &context.lock.read().unwrap().measurement;
+        assert!(!matches!(measurement, Measurement::Unavailable));
+        matches!(measurement, Measurement::Pending(_))
+            && calls().iter().any(|call| matches!(call, Call::Query(_)))
+    });
+    let recorded = calls().iter().filter(|call| matches!(call, Call::Record(_, _))).count();
+    let queried = calls().iter().filter(|call| matches!(call, Call::Query(_))).count();
+    assert_eq!(recorded, 2);
+    assert!(queried > 0);
+    start_batch(&c, 43, 1);
+    submit(&c, 6);
+    assert_eq!(calls().iter().filter(|call| matches!(call, Call::Record(_, _))).count(), recorded);
+
+    crate::externed_api::QUERY_UNAVAILABLE.store(false, Ordering::Release);
+    wait_until(|| calls().iter().filter(|call| matches!(call, Call::Query(_))).count() > queried);
+    assert_eq!(c.inner.shmem.reported_count.load(Ordering::Acquire), 0);
+    assert_eq!(calls().iter().filter(|call| matches!(call, Call::Record(_, _))).count(), recorded);
+    crate::externed_api::complete_stream(6);
+    wait_until(|| matches!(context.lock.read().unwrap().measurement, Measurement::Available));
+    assert_eq!(c.inner.shmem.reported_count.load(Ordering::Acquire), 0);
+
+    start_batch(&c, 44, 1);
+    submit(&c, 6);
+    close_batch(&c);
+    wait_until(|| c.inner.shmem.reported_count.load(Ordering::Acquire) == 1);
+    assert_eq!(c.inner.shmem.reports[0].batch_id.load(Ordering::Acquire), 44);
     assert_no_device_wait();
 }
 
@@ -575,6 +628,81 @@ fn late_multistream_tail_cannot_block_next_submission_or_publish_old_batch() {
     wait_until(|| matches!(context.lock.read().unwrap().measurement, Measurement::Available));
     assert_eq!(c.inner.shmem.reported_count.load(Ordering::Acquire), 0);
     assert_eq!(c.inner.shmem.reports[0].batch_id.load(Ordering::Acquire), 0);
+    assert_no_device_wait();
+}
+
+fn replacement_batch_duration(new_stream: u64, old_call_pending: bool, expected_us: u64) {
+    let c = client(1, true);
+    let mut old = Some(c.wait_for_token(6));
+    if !old_call_pending {
+        old.take().unwrap().complete(true);
+    }
+    clear_calls();
+
+    start_batch(&c, 43, 1);
+    let new = c.wait_for_token(new_stream);
+    assert_eq!(remaining(&c), 0);
+    if let Some(old) = old {
+        old.complete(true);
+    }
+    new.complete(true);
+
+    close_batch(&c);
+    wait_until(|| c.inner.shmem.reported_count.load(Ordering::Acquire) == 1);
+    let report = &c.inner.shmem.reports[0];
+    assert_eq!(report.batch_id.load(Ordering::Acquire), 43);
+    assert_eq!(c.inner.shmem.admitted_tokens[0].load(Ordering::Acquire), 1);
+    assert_eq!(report.duration_us.load(Ordering::Acquire), expected_us);
+    assert_eq!(calls().contains(&Call::Record(11, new_stream)), expected_us > 0);
+    assert_no_device_wait();
+}
+
+#[test]
+fn unresolved_same_stream_launch_suppresses_replacement_batch_timing() {
+    replacement_batch_duration(6, true, 0);
+}
+
+#[test]
+fn completed_same_stream_launch_allows_replacement_batch_timing() {
+    replacement_batch_duration(6, false, 2500);
+}
+
+#[test]
+fn unresolved_other_stream_launch_allows_replacement_batch_timing() {
+    replacement_batch_duration(7, true, 2500);
+}
+
+#[test]
+fn unresolved_idle_overdraft_launch_suppresses_replacement_batch_timing() {
+    let mut c = client(0, false);
+    Arc::get_mut(&mut c.inner).unwrap().sched_policy = SchedPolicy::Overdraft;
+    let shared = c.inner.shmem;
+    shared.tokens_remaining.close();
+    shared.state.store(STATE_IDLE, Ordering::Release);
+    shared.overdraft_limit.store(3, Ordering::Release);
+    shared.overdraft_timeout_us.store(60_000_000, Ordering::Release);
+    let pool = &shared.overdraft_pool;
+    assert!(pool.open_idle(pool.begin_round().unwrap()));
+    let dormant = pool.snapshot();
+    assert!(pool.try_acquire(dormant, 3, true));
+
+    let overdraft = c.wait_for_token(6);
+    assert!(pool.try_acquire(pool.snapshot(), 3, false));
+    assert_eq!(pool.snapshot(), dormant, "the Overdraft launch used exactly one token");
+    assert_eq!(shared.active_workers.load(Ordering::Acquire), 0);
+    assert!(calls().is_empty());
+
+    start_batch(&c, 43, 1);
+    submit(&c, 6);
+    assert_eq!(remaining(&c), 0);
+    overdraft.complete(true);
+    close_batch(&c);
+    wait_until(|| shared.reported_count.load(Ordering::Acquire) == 1);
+    let report = &shared.reports[0];
+    assert_eq!(report.batch_id.load(Ordering::Acquire), 43);
+    assert_eq!(shared.admitted_tokens[0].load(Ordering::Acquire), 1);
+    assert_eq!(report.duration_us.load(Ordering::Acquire), 0);
+    assert!(!calls().contains(&Call::Record(11, 6)));
     assert_no_device_wait();
 }
 
@@ -887,7 +1015,7 @@ fn destroyed_stream_never_receives_a_tail_or_a_completion_report() {
     submit(&c, 7);
     {
         let _paused = c.pause_measurement();
-        c.retire_stream(7);
+        c.retire_stream(StreamIdentity::new(7, 0));
     }
     clear_calls();
     close_batch(&c);
@@ -897,6 +1025,78 @@ fn destroyed_stream_never_receives_a_tail_or_a_completion_report() {
     assert!(calls().iter().all(|call| !matches!(call, Call::Record(_, 7))));
     assert_eq!(c.inner.shmem.reported_count.load(Ordering::Acquire), 0);
     assert_no_device_wait();
+}
+
+#[test]
+fn late_stream_retirement_preserves_the_replacement_update_and_batch() {
+    let c = client(2, false);
+    let original = StreamIdentity::new(6, 1);
+    let replacement = StreamIdentity::new(6, 2);
+    assert_eq!(c.graph_task_update(|| original, true, || 0), 0);
+    c.wait_for_stream_token(|| replacement).complete(true);
+    assert_eq!(remaining(&c), 1);
+    assert_eq!(c.graph_task_update(|| replacement, true, || 0), 0);
+
+    {
+        let _paused = c.pause_measurement();
+        c.retire_stream(original);
+    }
+    c.wait_for_stream_token(|| replacement).complete(true);
+    assert_eq!(remaining(&c), 1, "replacement task updates must still bypass admission");
+    assert_eq!(c.graph_task_update(|| replacement, false, || 0), 0);
+    close_batch(&c);
+    wait_until(|| c.inner.shmem.reported_count.load(Ordering::Acquire) == 1);
+    assert_eq!(c.inner.shmem.reports[0].duration_us.load(Ordering::Acquire), 2500);
+    assert_no_device_wait();
+}
+
+#[test]
+fn default_stream_alias_shares_outstanding_submissions() {
+    use crate::externed_api::{CAPTURE_STATUS, current_default_stream};
+    let c = client(1, false);
+    let default_handle = unsafe { current_default_stream() }.unwrap();
+    CAPTURE_STATUS.store(1, Ordering::Release);
+    let delayed = c.wait_for_stream_token(|| crate::ownership::stream_identity(0));
+    CAPTURE_STATUS.store(0, Ordering::Release);
+
+    start_batch(&c, 43, 1);
+    let current = c.wait_for_stream_token(|| crate::ownership::stream_identity(default_handle));
+    delayed.complete(true);
+    current.complete(true);
+    close_batch(&c);
+    wait_until(|| c.inner.shmem.reported_count.load(Ordering::Acquire) == 1);
+    let slot = &c.inner.shmem.reports[0];
+    assert_eq!(slot.batch_id.load(Ordering::Acquire), 43);
+    assert_eq!(slot.duration_us.load(Ordering::Acquire), 0);
+}
+
+#[test]
+fn timing_report_uses_the_device_start_after_queued_work() {
+    use crate::externed_api::{ELAPSED_BITS, set_event_timestamp};
+    let c = client(1, false);
+    ELAPSED_BITS.store(2.0f32.to_bits(), Ordering::Relaxed);
+    submit(&c, 6);
+    let slot = &c.inner.shmem.reports[0];
+    slot.cpu_start_us.store(1000, Ordering::Relaxed);
+    set_event_timestamp(timing(&c).start_event, 4000);
+    close_batch(&c);
+    wait_until(|| c.inner.shmem.reported_count.load(Ordering::Acquire) == 1);
+    assert_eq!(slot.cpu_start_us.load(Ordering::Acquire), shmem::REPORT_DEVICE_CLOCK | 4000);
+    assert_eq!(slot.duration_us.load(Ordering::Acquire), 2000);
+}
+
+#[test]
+fn inconsistent_device_timestamp_units_only_report_elapsed_time() {
+    use crate::externed_api::set_event_timestamp;
+    let c = client(1, false);
+    submit(&c, 6);
+    set_event_timestamp(timing(&c).start_event, 4000);
+    set_event_timestamp(100, 600_000);
+    close_batch(&c);
+    wait_until(|| c.inner.shmem.reported_count.load(Ordering::Acquire) == 1);
+    let slot = &c.inner.shmem.reports[0];
+    assert_eq!(slot.cpu_start_us.load(Ordering::Acquire), shmem::REPORT_ELAPSED_ONLY);
+    assert_eq!(slot.duration_us.load(Ordering::Acquire), 2500);
 }
 
 #[test]
@@ -958,6 +1158,36 @@ fn graph_task_update_blocks_measurement_and_bypasses_admission_across_threads() 
     wait_until(|| c.inner.shmem.reported_count.load(Ordering::Acquire) == 1);
     assert_eq!(c.inner.shmem.reports[0].batch_id.load(Ordering::Acquire), 44);
     assert_eq!(c.inner.shmem.reports[0].duration_us.load(Ordering::Acquire), 2500);
+    assert_no_device_wait();
+}
+
+#[test]
+fn graph_update_rechecks_waiter_even_when_wake_precedes_futex() {
+    use crate::wait_observer as observed;
+
+    let c = client(0, false);
+    c.inner.shmem.state.store(STATE_IDLE, Ordering::Release);
+    observed::WAIT_BARRIERS.set((Barrier::new(2), Barrier::new(2))).unwrap();
+    let (reached, resume) = observed::WAIT_BARRIERS.get().unwrap();
+    let (updated, updated_thread) = waiting_thread(c.clone(), 6);
+    reached.wait();
+    let (unrelated, unrelated_thread) = waiting_thread(c.clone(), 7);
+
+    assert_eq!(c.graph_task_update(|| StreamIdentity::new(6, 0), true, || 0), 0);
+    resume.wait();
+    updated.recv_timeout(Duration::from_secs(2)).expect("Graph update must let stream 6 bypass a missed wake");
+    updated_thread.join().unwrap();
+    assert!(unrelated.try_recv().is_err(), "stream 7 still needs admission");
+    assert_eq!(c.inner.shmem.state.load(Ordering::Acquire), STATE_IDLE);
+    assert_eq!(remaining(&c), 0);
+    assert_eq!(c.inner.shmem.active_workers.load(Ordering::Acquire), 0);
+
+    start_batch(&c, 43, 2);
+    unrelated.recv_timeout(Duration::from_secs(2)).unwrap();
+    unrelated_thread.join().unwrap();
+    assert_eq!(remaining(&c), 1);
+    submit(&c, 6);
+    assert_eq!(remaining(&c), 1, "an active Graph update must not consume a batch token");
     assert_no_device_wait();
 }
 

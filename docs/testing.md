@@ -77,6 +77,7 @@ ELF architecture and shared-object type, required hook and SDK exports, and
 `ldd -r` resolution of system dependencies. CANN/runtime/DCMI symbols are
 resolved lazily and must not appear in `DT_NEEDED`. It requires
 and records the spatial-policy APIs, because spatial is the default policy.
+`build-info.json` also records missing optional Graph and asynchronous timing APIs.
 These checks do not initialize CANN or DCMI and do not execute NPU kernels.
 
 CI runs this build independently on native runners:
@@ -210,6 +211,7 @@ runtime 库，以及 `/usr/local/Ascend/driver/lib64/driver` 下的 DCMI 库和�
 hook 与 SDK 导出符号，以及 `ldd -r` 是否能解析系统依赖；CANN/runtime/DCMI
 按需解析，不能出现在 `DT_NEEDED` 中，
 要求并记录 CANN 提供空分所需 API，因为空分已是默认策略。
+`build-info.json` 还会列出 SDK 中缺失的可选 Graph 和异步计时 API。
 这些检查不会初始化 CANN/DCMI 或执行 NPU 算子。
 
 CI 分别在原生运行器构建：

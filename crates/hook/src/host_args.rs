@@ -43,7 +43,8 @@ pub(crate) fn submit_legacy_launch(stream: u64, submit: impl FnOnce() -> u64) ->
     if active != 0 && active == std::process::id() {
         return submit();
     }
-    let ticket = crate::npu_limiter().wait_for_token(stream);
+    let ticket =
+        crate::npu_limiter().wait_for_stream_token(|| crate::ownership::stream_identity(stream));
     let result = submit();
     ticket.complete(result == RT_ERROR_NONE);
     result
@@ -55,8 +56,9 @@ pub(crate) fn submit_acl_launch(
     submit: impl FnOnce() -> i32,
 ) -> i32 {
     let scope = NativeScope::enter(&ACL_LAUNCH_PID);
-    let ticket =
-        (scope.outermost && should_admit()).then(|| crate::npu_limiter().wait_for_token(stream));
+    let ticket = (scope.outermost && should_admit()).then(|| {
+        crate::npu_limiter().wait_for_stream_token(|| crate::ownership::stream_identity(stream))
+    });
     let result = submit();
     if let Some(ticket) = ticket {
         ticket.complete(result == 0);
@@ -67,7 +69,11 @@ pub(crate) fn submit_acl_launch(
 pub(crate) fn submit_graph_update(stream: u64, start: bool, update: impl FnOnce() -> i32) -> i32 {
     let scope = NativeScope::enter(&TASK_UPDATE_PID);
     if scope.outermost {
-        crate::npu_limiter().graph_task_update(stream, start, update)
+        crate::npu_limiter().graph_task_update(
+            || crate::ownership::stream_identity(stream),
+            start,
+            update,
+        )
     } else {
         update()
     }

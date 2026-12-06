@@ -11,6 +11,8 @@ pub mod externed_api {
     pub unsafe fn create_measurement_event(value: *mut u64) -> i32 { unsafe { *value = 1 }; 0 }
     pub unsafe fn rtEventRecord(_: u64, _: u64) -> usize { 0 }
     pub unsafe fn query_event_status(_: u64) -> Result<bool, i32> { Ok(true) }
+    pub unsafe fn current_default_stream() -> Option<u64> { None }
+    pub unsafe fn event_timestamp(_: u64) -> Option<u64> { None }
     pub unsafe fn rtEventElapsedTime(value: *mut f32, _: u64, _: u64) -> usize { unsafe { *value = 1.0 }; 0 }
     pub unsafe fn rtCtxGetCurrent(out: *mut u64) -> i32 { unsafe { *out = 0 }; 0 }
     pub unsafe fn rtCtxSetCurrent(_: u64) -> i32 { 0 }
