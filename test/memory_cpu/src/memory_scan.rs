@@ -41,7 +41,7 @@ fn other(offset: i32) -> i32 { me().checked_add(100_000 + offset).unwrap() }
 fn spatial_compute_bypass_preserves_memory_quota_reservation_and_rejection() {
     let mut c = client(1000, 600);
     Arc::get_mut(&mut c.inner).unwrap().sched_policy = SchedPolicy::Spatial;
-    c.wait_for_token(99);
+    c.wait_for_token(99).complete(true);
     assert!(c.is_hbm_limited());
     assert_eq!(c.check_memory_quota(401), RT_ERROR_MEMORY_ALLOCATION);
     assert_eq!(c.inner.shmem.memory_used.load(Ordering::Acquire), 600);

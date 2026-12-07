@@ -21,6 +21,14 @@ impl<T: Send + Sync + 'static> ProcessLocal<T> {
         Self(AtomicPtr::new(std::ptr::null_mut()))
     }
 
+    pub(crate) fn get(&self, pid: u32) -> Option<&T> {
+        let entry = self.0.load(Ordering::Acquire);
+        if entry.is_null() || unsafe { (*entry).pid } != pid {
+            return None;
+        }
+        unsafe { &*entry }.value.get()
+    }
+
     pub(crate) fn get_or_init(&self, pid: u32, initialize: impl FnOnce() -> T) -> &T {
         loop {
             let old = self.0.load(Ordering::Acquire);

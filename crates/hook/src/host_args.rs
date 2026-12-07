@@ -1,42 +1,81 @@
-//! CANN's HostArgs eager launch path does not necessarily call a legacy rt* hook.
+//! Coordinate admissions across ACL and legacy runtime calls.
 
 use std::cell::Cell;
 use std::ffi::c_void;
 use std::sync::atomic::AtomicPtr;
+use std::thread::LocalKey;
+
+use limiter::externed_api::RT_ERROR_NONE;
 
 thread_local! {
-    // PID rather than a boolean: a fork child must not inherit an admission bypass.
-    static HOST_ARGS_PID: Cell<u32> = const { Cell::new(0) };
+    // A fork child checks its PID before reusing the enclosing native scope.
+    static ACL_LAUNCH_PID: Cell<u32> = const { Cell::new(0) };
+    static TASK_UPDATE_PID: Cell<u32> = const { Cell::new(0) };
 }
 
-struct HostArgsScope {
+struct NativeScope {
+    active_pid: &'static LocalKey<Cell<u32>>,
     previous: u32,
     outermost: bool,
 }
 
-impl HostArgsScope {
-    fn enter() -> Self {
+impl NativeScope {
+    fn enter(active_pid: &'static LocalKey<Cell<u32>>) -> Self {
         let pid = std::process::id();
-        let previous = HOST_ARGS_PID.with(|active| active.replace(pid));
+        let previous = active_pid.with(|active| active.replace(pid));
         Self {
+            active_pid,
             previous,
             outermost: previous != pid,
         }
     }
 }
 
-impl Drop for HostArgsScope {
+impl Drop for NativeScope {
     fn drop(&mut self) {
-        HOST_ARGS_PID.with(|active| active.set(self.previous));
+        self.active_pid.with(|active| active.set(self.previous));
     }
 }
 
-/// Keep standalone legacy launches unchanged. A HostArgs implementation may
-/// delegate to one of them, but the outer call has already handled admission.
-pub(crate) fn admit_legacy_launch(stream: u64) {
-    let active = HOST_ARGS_PID.with(Cell::get);
-    if active == 0 || active != std::process::id() {
-        crate::npu_limiter().wait_for_token(stream);
+/// An ACL implementation may delegate to a legacy hook with the outer ticket still active.
+pub(crate) fn submit_legacy_launch(stream: u64, submit: impl FnOnce() -> u64) -> u64 {
+    let active = ACL_LAUNCH_PID.with(Cell::get);
+    if active != 0 && active == std::process::id() {
+        return submit();
+    }
+    let ticket =
+        crate::npu_limiter().wait_for_stream_token(|| crate::ownership::stream_identity(stream));
+    let result = submit();
+    ticket.complete(result == RT_ERROR_NONE);
+    result
+}
+
+pub(crate) fn submit_acl_launch(
+    stream: u64,
+    should_admit: impl FnOnce() -> bool,
+    submit: impl FnOnce() -> i32,
+) -> i32 {
+    let scope = NativeScope::enter(&ACL_LAUNCH_PID);
+    let ticket = (scope.outermost && should_admit()).then(|| {
+        crate::npu_limiter().wait_for_stream_token(|| crate::ownership::stream_identity(stream))
+    });
+    let result = submit();
+    if let Some(ticket) = ticket {
+        ticket.complete(result == 0);
+    }
+    result
+}
+
+pub(crate) fn submit_graph_update(stream: u64, start: bool, update: impl FnOnce() -> i32) -> i32 {
+    let scope = NativeScope::enter(&TASK_UPDATE_PID);
+    if scope.outermost {
+        crate::npu_limiter().graph_task_update(
+            || crate::ownership::stream_identity(stream),
+            start,
+            update,
+        )
+    } else {
+        update()
     }
 }
 
@@ -77,34 +116,30 @@ pub unsafe extern "C" fn aclrtLaunchKernelWithHostArgs(
     placeholder_count: usize,
 ) -> i32 {
     let real = real();
-    let scope = HostArgsScope::enter();
-    if scope.outermost {
-        let mut capture_status = 0;
-        let mut model = 0;
-        let result = unsafe {
-            limiter::externed_api::rtStreamGetCaptureInfo(
-                stream as u64,
-                &mut capture_status,
-                &mut model,
+    submit_acl_launch(
+        stream as u64,
+        || should_admit_host_args(stream as u64),
+        || unsafe {
+            real(
+                func_handle,
+                num_blocks,
+                stream,
+                config,
+                host_args,
+                args_size,
+                placeholders,
+                placeholder_count,
             )
-        };
-        // Capturing records work for a later graph replay. Waiting here can
-        // synchronize an unfinished capture and would also charge it twice.
-        // A failed capture query must not disable admission for eager launches.
-        if result != 0 || capture_status == 0 {
-            crate::npu_limiter().wait_for_token(stream as u64);
-        }
-    }
-    unsafe {
-        real(
-            func_handle,
-            num_blocks,
-            stream,
-            config,
-            host_args,
-            args_size,
-            placeholders,
-            placeholder_count,
-        )
-    }
+        },
+    )
+}
+
+/// Captured work is charged on replay and a failed status query keeps eager admission active.
+fn should_admit_host_args(stream: u64) -> bool {
+    let mut capture_status = 0;
+    let mut model = 0;
+    let result = unsafe {
+        limiter::externed_api::rtStreamGetCaptureInfo(stream, &mut capture_status, &mut model)
+    };
+    result != 0 || capture_status == 0
 }
