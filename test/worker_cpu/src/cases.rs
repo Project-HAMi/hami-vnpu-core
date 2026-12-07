@@ -682,6 +682,39 @@ fn dead_worker_claim_before_report_publication_is_reusable() {
 }
 
 #[test]
+fn stale_free_slot_observation_cannot_erase_a_preserved_report() {
+    use crate::token_observer as observed;
+    let c = client(1, false);
+    let shared = c.inner.shmem;
+    let slot = &shared.reports[0];
+    let pid = std::process::id() as i32;
+    slot.occupied.store(0, Ordering::Relaxed);
+    slot.pid.store(0, Ordering::Release);
+    observed::BARRIERS.set((Barrier::new(2), Barrier::new(2))).unwrap();
+    observed::PAUSE.store(true, Ordering::Release);
+    let delayed = thread::spawn(move || SchedulerClient::register_worker_slot(shared, pid));
+    let (reached, resume) = observed::BARRIERS.get().unwrap();
+    reached.wait();
+
+    assert_eq!(SchedulerClient::register_worker_slot(shared, pid), 0);
+    shared.state.store(STATE_MEASURING, Ordering::Release);
+    slot.duration_us.store(2500, Ordering::Relaxed);
+    shared.admitted_tokens[0].store(1, Ordering::Relaxed);
+    slot.batch_id.store(42, Ordering::Release);
+    c.retire_context(0);
+    assert_eq!(slot.pid.load(Ordering::Acquire), 0);
+    assert_eq!(slot.occupied.load(Ordering::Acquire), 2);
+    resume.wait();
+    assert_eq!(delayed.join().unwrap(), 1);
+
+    assert_eq!(slot.pid.load(Ordering::Acquire), 0);
+    assert_eq!(slot.occupied.load(Ordering::Acquire), 2);
+    assert_eq!(slot.batch_id.load(Ordering::Acquire), 42);
+    assert_eq!(slot.duration_us.load(Ordering::Acquire), 2500);
+    assert_eq!(shared.admitted_tokens[0].load(Ordering::Acquire), 1);
+}
+
+#[test]
 fn fork_return_cannot_refund_the_parents_shared_ledger() {
     let mut client = client(0, false);
     let path = std::env::temp_dir().join(format!("vnpu-fork-completion-{}", std::process::id()));
@@ -733,6 +766,7 @@ fn stale_manager_cannot_authorize_normal_or_overdraft_launches() {
     let shared = c.inner.shmem;
     shared.manager_heartbeat.store(0, Ordering::Release);
     assert!(!c.try_consume_one_token(42));
+    assert_eq!(remaining(&c), 3, "an already expired lease must not spend a ticket");
     shared.state.store(STATE_IDLE, Ordering::Release);
     shared.overdraft_limit.store(10, Ordering::Release);
     let round = shared.overdraft_pool.begin_round().unwrap();
@@ -745,13 +779,47 @@ fn stale_manager_cannot_authorize_normal_or_overdraft_launches() {
 }
 
 #[test]
+fn expired_lease_between_precheck_and_overdraft_debit_denies_launch() {
+    use crate::token_observer as observed;
+    let c = client(0, false);
+    let shared = c.inner.shmem;
+    shared.state.store(STATE_IDLE, Ordering::Release);
+    shared.overdraft_limit.store(10, Ordering::Release);
+    let round = shared.overdraft_pool.begin_round().unwrap();
+    assert!(shared.overdraft_pool.open_idle(round));
+    let snapshot = shared.overdraft_pool.snapshot();
+
+    observed::BARRIERS.set((Barrier::new(2), Barrier::new(2))).unwrap();
+    observed::PAUSE.store(true, Ordering::Release);
+    let delayed = {
+        let c = c.clone();
+        thread::spawn(move || c.try_idle_overdraft(true))
+    };
+    let (reached, resume) = observed::BARRIERS.get().unwrap();
+    reached.wait();
+    shared.manager_heartbeat.store(0, Ordering::Release);
+    resume.wait();
+
+    assert!(!delayed.join().unwrap(), "an expired lease authorized an overdraft launch");
+    assert_ne!(snapshot, shared.overdraft_pool.snapshot(), "the rejected debit must not be refunded");
+    shared.manager_heartbeat.store(monotonic_time_us(), Ordering::Release);
+    assert!(c.try_idle_overdraft(false));
+}
+
+#[test]
 fn measurement_waits_until_admitted_native_submission_returns() {
     let c = client(1, true);
     let shared = c.inner.shmem;
     let native_call = c.admit_launch(6).unwrap();
     shared.state.store(STATE_MEASURING, Ordering::Release);
     let (rx, worker) = waiting_thread(c.clone(), 6);
-    assert!(rx.recv_timeout(Duration::from_millis(25)).is_err());
+    wait_until(|| {
+        crate::wait_observer::ACTIVE_MEASURING_WAITS.load(Ordering::Acquire) != 0
+            || shared.reports[0].batch_id.load(Ordering::Acquire) != 0
+    });
+    assert_ne!(0, crate::wait_observer::ACTIVE_MEASURING_WAITS.load(Ordering::Acquire),
+        "worker did not wait for the in-flight launch");
+    assert!(rx.try_recv().is_err());
     assert_eq!(0, shared.reports[0].batch_id.load(Ordering::Acquire));
     assert!(calls().is_empty(), "the tail event would overtake an admitted launch");
     drop(native_call);

@@ -8,6 +8,7 @@ use crate::shmem::{LocalContainerShmem, STATE_RUNNING};
 pub static REGION: std::sync::OnceLock<&'static LocalContainerShmem> = std::sync::OnceLock::new();
 pub static CHANGE_AFTER_UNLOCK: AtomicBool = AtomicBool::new(false);
 pub static CHANGE_BEFORE_SYSCALL: AtomicBool = AtomicBool::new(false);
+pub static ACTIVE_MEASURING_WAITS: AtomicU64 = AtomicU64::new(0);
 pub static WAIT_CALLS: AtomicU64 = AtomicU64::new(0);
 pub static WAIT_ERRNO: AtomicI32 = AtomicI32::new(-1);
 pub static WAIT_TID: AtomicI32 = AtomicI32::new(0);
@@ -56,6 +57,9 @@ pub mod futex {
     use super::*;
     pub fn wait_timeout(atom: &std::sync::atomic::AtomicU32, expected: u32, timeout: u64) {
         if timeout < 200_000 {
+            if expected == crate::shmem::STATE_MEASURING {
+                ACTIVE_MEASURING_WAITS.fetch_add(1, Ordering::Release);
+            }
             crate::raw_futex::wait_timeout(atom, expected, timeout);
             return;
         }

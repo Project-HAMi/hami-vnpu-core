@@ -17,6 +17,11 @@ fn main() {
     let acquire = "remaining.try_acquire(snapshot, batch)";
     assert_eq!(worker.matches(acquire).count(), 1);
     let worker = worker.replace(acquire, &format!("{{ crate::token_observer::after_snapshot(); let acquired = {acquire}; crate::token_observer::after_acquire(acquired); acquired }}"));
+    let mut worker = worker;
+    for boundary in ["let claimed = slot", "let acquired = shared.overdraft_pool"] {
+        assert_eq!(worker.matches(boundary).count(), 1);
+        worker = worker.replace(boundary, &format!("crate::token_observer::pause(); {boundary}"));
+    }
     fs::write(out.join("worker.rs"), worker.replace(import,
         "use std::sync::{Arc, Mutex}; use crate::wait_observer::RwLock;")).unwrap();
     fs::write(out.join("source.rs"), format!(

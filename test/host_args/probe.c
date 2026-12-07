@@ -18,7 +18,7 @@ static void (*capture)(unsigned, int);
 static void (*mode)(int);
 static int (*select_device)(int);
 static _Atomic uint64_t *tokens;
-static atomic_int started, completed;
+static atomic_int started, completed, stop_heartbeats;
 static void call_stream(void *stream) {
     assert(launch((void *)0x1234, UINT32_C(0xfedcba98), stream,
                   (void *)0x9876, (void *)0x4567, (size_t)UINT64_C(0x100000002),
@@ -33,6 +33,21 @@ static void *parallel(void *arg) {
 static void *blocked(void *arg) {
     (void)arg; atomic_store(&started, 1); call(); atomic_store(&completed, 1); return NULL;
 }
+static void refresh_heartbeat(unsigned char *shm) {
+    struct timespec now;
+    assert(!clock_gettime(CLOCK_MONOTONIC, &now));
+    atomic_store((_Atomic uint64_t *)(shm + 6208),
+                 (uint64_t)now.tv_sec * 1000000 + now.tv_nsec / 1000);
+}
+static void *heartbeat_loop(void *arg) {
+    unsigned char **domains = arg;
+    while (!atomic_load(&stop_heartbeats)) {
+        refresh_heartbeat(domains[0]);
+        refresh_heartbeat(domains[1]);
+        usleep(100000);
+    }
+    return NULL;
+}
 static unsigned char *domain(const char *base, int physical) {
     char *device_path = NULL;
     assert(asprintf(&device_path, "%s.device-%d", base, physical) > 0);
@@ -44,10 +59,7 @@ static unsigned char *domain(const char *base, int physical) {
     atomic_store((_Atomic uint64_t *)(shm + 16), 100); // configured compute limit
     atomic_store((_Atomic int32_t *)(shm + 6200), getppid()); // live manager owner
     atomic_store((_Atomic uint32_t *)(shm + 6204), 1); // published lease generation
-    struct timespec now;
-    assert(!clock_gettime(CLOCK_MONOTONIC, &now));
-    atomic_store((_Atomic uint64_t *)(shm + 6208),
-                 (uint64_t)now.tv_sec * 1000000 + now.tv_nsec / 1000); // fresh heartbeat
+    refresh_heartbeat(shm);
     atomic_store((_Atomic uint32_t *)(shm + 6220), 1); // initialized
     atomic_store((_Atomic uint32_t *)(shm + 28), 1); // dynamic policy
     atomic_store((_Atomic uint64_t *)(shm + 32), 1); // batch
@@ -66,6 +78,9 @@ int main(int argc, char **argv) {
     const char *base = getenv("NPU_LOCAL_SHM_PATH");
     assert(base);
     unsigned char *shm = domain(base, 0), *shm_one = domain(base, 1);
+    unsigned char *domains[] = {shm, shm_one};
+    pthread_t heartbeat;
+    assert(!pthread_create(&heartbeat, NULL, heartbeat_loop, domains));
     tokens = (_Atomic uint64_t *)(shm + 40);
     _Atomic uint64_t *tokens_one = (_Atomic uint64_t *)(shm_one + 40);
     // Capture must return even with STATE_IDLE, without initializing a worker.
@@ -93,6 +108,11 @@ int main(int argc, char **argv) {
         assert(atomic_load(tokens) == before_zero - (device == 0 ? 2 : 0));
         assert(atomic_load(tokens_one) == before_one - (device == 1 ? 2 : 0));
     }
+    // Exercise admission after the original three-second lease would expire.
+    struct timespec delay = {3, 200000000};
+    assert(!nanosleep(&delay, NULL));
+    assert(atomic_load((_Atomic uint32_t *)(shm + 6204)) == 1);
+    assert(atomic_load((_Atomic uint32_t *)(shm_one + 6204)) == 1);
     pthread_t threads[4]; before = atomic_load(tokens);
     for (int i = 0; i < 4; ++i) assert(!pthread_create(&threads[i], NULL, parallel, NULL));
     for (int i = 0; i < 4; ++i) assert(!pthread_join(threads[i], NULL));
@@ -113,6 +133,8 @@ int main(int argc, char **argv) {
     mode(0); capture(1, 0);
     assert(dlclose(acl) == 0);
     call();
+    atomic_store(&stop_heartbeats, 1);
+    assert(!pthread_join(heartbeat, NULL));
     printf("PASS %s: ABI, capture, errors, nested delegation, replay, per-card streams, threads, fork, quota wait, SDK lifetime\n", argv[1]);
     return 0;
 }

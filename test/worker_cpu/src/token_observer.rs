@@ -1,4 +1,4 @@
-//! Pause one real admission attempt after its state/batch checks, before its CAS.
+//! Pause real scheduler operations at their atomic boundaries.
 use std::sync::{Barrier, OnceLock};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
@@ -19,7 +19,7 @@ pub fn after_acquire(acquired: bool) {
     }
 }
 
-fn pause() {
+pub(crate) fn pause() {
     if PAUSE.swap(false, Ordering::AcqRel)
         || PAUSE_COUNT.fetch_update(Ordering::AcqRel, Ordering::Acquire, |n| n.checked_sub(1)).is_ok()
     {

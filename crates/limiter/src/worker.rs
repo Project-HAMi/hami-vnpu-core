@@ -624,18 +624,26 @@ impl SchedulerClient {
             if owner != 0 && proc_alive(owner) {
                 continue;
             }
-            if slot.batch_id.load(Ordering::Acquire) != 0
-                && slot.batch_id.load(Ordering::Relaxed) == shmem.batch_id.load(Ordering::Acquire)
-                && shmem.state.load(Ordering::Acquire) != STATE_IDLE
-            {
-                // Preserve a retired or dead context's already completed report.
+            let pending_report = || {
+                let batch = slot.batch_id.load(Ordering::Acquire);
+                batch != 0
+                    && batch == shmem.batch_id.load(Ordering::Acquire)
+                    && shmem.state.load(Ordering::Acquire) != STATE_IDLE
+            };
+            if pending_report() {
                 continue;
             }
-            if slot
+            let claimed = slot
                 .pid
                 .compare_exchange(owner, pid, Ordering::AcqRel, Ordering::Relaxed)
-                .is_err()
-            {
+                .is_ok();
+            if !claimed {
+                continue;
+            }
+            // A context could have claimed, reported and retired while our
+            // observed PID was free. Recheck with exclusive slot ownership.
+            if pending_report() {
+                slot.pid.store(owner, Ordering::Release);
                 continue;
             }
             slot.occupied.store(0, Ordering::Release);
@@ -728,6 +736,7 @@ impl SchedulerClient {
         // A state change after a successful reservation may conservatively
         // retire that old ticket. Never refund into a potentially newer batch.
         current_batch()
+            && self.admission_manager_is_live()
             && remaining.try_acquire(snapshot, batch)
             && self.admission_manager_is_live()
             && current_batch()
@@ -979,15 +988,20 @@ impl SchedulerClient {
 
     fn try_idle_overdraft(&self, timed_out: bool) -> bool {
         let shared = self.inner.shmem;
-        shared.overdraft_limit.load(Ordering::Relaxed) != 0
-            && self.admission_manager_is_live()
-            && shared.overdraft_pool.try_acquire_idle(
-                &shared.state,
-                &shared.batch_id,
-                STATE_IDLE,
-                &shared.overdraft_limit,
-                timed_out,
-            )
+        if shared.overdraft_limit.load(Ordering::Relaxed) == 0 || !self.admission_manager_is_live()
+        {
+            return false;
+        }
+        let acquired = shared.overdraft_pool.try_acquire_idle(
+            &shared.state,
+            &shared.batch_id,
+            STATE_IDLE,
+            &shared.overdraft_limit,
+            timed_out,
+        );
+        // If the lease expired during acquisition, retire the old ticket.
+        // Refunding it could reopen an allowance that a new manager closed.
+        acquired && self.admission_manager_is_live()
     }
 
     fn measure_and_report_batch(&self, timing: &ContextTiming, lock: &mut InnerLock) {
