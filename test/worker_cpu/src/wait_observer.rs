@@ -1,8 +1,11 @@
 //! Test seams around real std locks and Linux futex; production expressions
 //! remain unchanged. Each case runs in its own process to isolate the flags.
 use std::ops::{Deref, DerefMut};
-use std::sync::{Barrier, LockResult, PoisonError, RwLockReadGuard, RwLockWriteGuard, TryLockResult};
 use std::sync::atomic::{AtomicBool, AtomicI32, AtomicU64, Ordering};
+use std::sync::{
+    LockResult, Mutex, OnceLock, PoisonError, RwLockReadGuard, RwLockWriteGuard, TryLockResult, mpsc,
+};
+use std::time::Duration;
 use crate::shmem::{LocalContainerShmem, STATE_RUNNING};
 
 pub static REGION: std::sync::OnceLock<&'static LocalContainerShmem> = std::sync::OnceLock::new();
@@ -11,8 +14,15 @@ pub static CHANGE_BEFORE_SYSCALL: AtomicBool = AtomicBool::new(false);
 pub static WAIT_CALLS: AtomicU64 = AtomicU64::new(0);
 pub static WAIT_ERRNO: AtomicI32 = AtomicI32::new(-1);
 pub static WAIT_TID: AtomicI32 = AtomicI32::new(0);
-pub static WAIT_BARRIERS: std::sync::OnceLock<(Barrier, Barrier)> = std::sync::OnceLock::new();
 pub static WRITE_UNLOCKS: AtomicU64 = AtomicU64::new(0);
+static WAIT_GATE: OnceLock<(mpsc::Sender<()>, Mutex<mpsc::Receiver<()>>)> = OnceLock::new();
+
+pub fn pause_first_wait() -> (mpsc::Receiver<()>, mpsc::Sender<()>) {
+    let (reached_tx, reached_rx) = mpsc::channel();
+    let (resume_tx, resume_rx) = mpsc::channel();
+    WAIT_GATE.set((reached_tx, Mutex::new(resume_rx))).unwrap();
+    (reached_rx, resume_tx)
+}
 
 pub fn publish_next_batch() {
     let region = REGION.get().unwrap();
@@ -60,9 +70,13 @@ pub mod futex {
         let first = WAIT_CALLS.fetch_add(1, Ordering::Relaxed) == 0;
         WAIT_TID.store(unsafe { libc::syscall(libc::SYS_gettid) } as i32, Ordering::Release);
         if CHANGE_BEFORE_SYSCALL.swap(false, Ordering::AcqRel) { publish_next_batch(); }
-        if first && let Some((reached, resume)) = WAIT_BARRIERS.get() {
-            reached.wait();
-            resume.wait();
+        if first && let Some((reached, resume)) = WAIT_GATE.get() {
+            reached.send(()).expect("futex observer was dropped");
+            resume
+                .lock()
+                .unwrap()
+                .recv_timeout(Duration::from_secs(2))
+                .expect("futex waiter was not resumed");
         }
         wait();
         WAIT_ERRNO.store(std::io::Error::last_os_error().raw_os_error().unwrap_or(0), Ordering::Release);

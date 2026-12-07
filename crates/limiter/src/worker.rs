@@ -454,7 +454,7 @@ struct ContextTiming {
     my_slot_idx: usize,
     lock: RwLock<InnerLock>,
     retired: AtomicBool,
-    start_event: u64,
+    start_event: AtomicU64,
     tail_events: Mutex<Vec<u64>>,
 }
 
@@ -614,15 +614,11 @@ impl SchedulerClient {
             .or_insert_with(|| {
                 let my_slot_idx =
                     Self::register_worker_slot(self.inner.shmem, std::process::id() as i32);
-                let mut start_event = 0;
-                if check_rts!(unsafe { create_measurement_event(&mut start_event) }) != 0 {
-                    start_event = 0;
-                }
                 Arc::new(ContextTiming {
                     my_slot_idx,
                     lock: RwLock::new(InnerLock::default()),
                     retired: AtomicBool::new(false),
-                    start_event,
+                    start_event: AtomicU64::new(0),
                     tail_events: Mutex::new(Vec::new()),
                 })
             })
@@ -1027,12 +1023,20 @@ impl SchedulerClient {
         shared.measurement_started_us[timing.my_slot_idx].store(0, Ordering::Relaxed);
         shared.active_workers.fetch_add(1, Ordering::Release);
 
-        if timing.start_event != 0
-            && !lock.outstanding_by_stream.contains_key(&stream)
+        if !lock.outstanding_by_stream.contains_key(&stream)
             && matches!(lock.measurement, Measurement::Available)
-            && self.record_measurement_event(timing.start_event, stream)
         {
-            lock.measurement = Measurement::Started(batch, stream);
+            let mut event = timing.start_event.load(Ordering::Relaxed);
+            if event == 0 {
+                let mut new_event = 0;
+                if check_rts!(unsafe { create_measurement_event(&mut new_event) }) == 0 {
+                    event = new_event;
+                    timing.start_event.store(event, Ordering::Relaxed);
+                }
+            }
+            if event != 0 && self.record_measurement_event(event, stream) {
+                lock.measurement = Measurement::Started(batch, stream);
+            }
         }
         self.start_collector().unpark();
     }
@@ -1122,7 +1126,7 @@ impl SchedulerClient {
                 Measurement::Started(started, _) if started != batch || state == STATE_IDLE => {
                     PendingMeasurement {
                         batch: started,
-                        events: vec![timing.start_event],
+                        events: vec![timing.start_event.load(Ordering::Relaxed)],
                         timed_tail: None,
                         can_report: false,
                         retry_query_at: None,
@@ -1176,7 +1180,10 @@ impl SchedulerClient {
         }
         let mut pending = PendingMeasurement {
             batch,
-            events: start.map(|_| timing.start_event).into_iter().collect(),
+            events: start
+                .map(|_| timing.start_event.load(Ordering::Relaxed))
+                .into_iter()
+                .collect(),
             timed_tail: None,
             can_report: false,
             retry_query_at: None,
@@ -1256,7 +1263,9 @@ impl SchedulerClient {
         let interval = if pending.can_report && self.is_measuring(pending.batch) {
             let measured = pending
                 .timed_tail
-                .and_then(|tail| Self::measured_interval(timing.start_event, tail))
+                .and_then(|tail| {
+                    Self::measured_interval(timing.start_event.load(Ordering::Relaxed), tail)
+                })
                 .filter(|(start, _)| {
                     *start != shmem::REPORT_ELAPSED_ONLY
                         || self.inner.shmem.active_workers.load(Ordering::Acquire) == 1

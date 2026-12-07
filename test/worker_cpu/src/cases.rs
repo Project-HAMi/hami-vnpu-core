@@ -36,7 +36,7 @@ fn client(tokens: u64, active: bool) -> SchedulerClient {
                 ..InnerLock::default()
             }),
             retired: AtomicBool::new(false),
-            start_event: 11,
+            start_event: AtomicU64::new(11),
             tail_events: Mutex::new(Vec::new()),
         }))])),
         collector: OnceLock::new(),
@@ -498,11 +498,22 @@ fn default_stream_reports_after_its_context_tail_completes() {
     let stream = crate::externed_api::default_stream_handle(context);
     submit(&c, 0);
     let timing = c.context_timing(context);
+    let start = timing.start_event.load(Ordering::Relaxed);
     crate::externed_api::hold_stream(stream);
+    crate::externed_api::complete_event(start);
     close_batch(&c);
-    wait_until(|| calls().iter().any(|call| {
-        matches!(call, Call::Record(event, target) if *target == stream && *event != timing.start_event)
-    }));
+    let mut tail = None;
+    wait_until(|| {
+        tail = calls().into_iter().find_map(|call| match call {
+            Call::Record(event, target) if target == stream && event != start => Some(event),
+            _ => None,
+        });
+        tail.is_some()
+    });
+    let tail = tail.unwrap();
+    wait_until(|| {
+        calls().iter().filter(|call| matches!(call, Call::Query(event) if *event == tail)).count() >= 2
+    });
     assert_eq!(c.inner.shmem.reported_count.load(Ordering::Acquire), 0);
     crate::externed_api::complete_stream(stream);
     wait_until(|| c.inner.shmem.reported_count.load(Ordering::Acquire) == 1);
@@ -824,7 +835,7 @@ fn contexts_on_one_card_have_independent_timing_resources_and_report_slots() {
     submit(&c, 2002);
     let second = c.context_timing(202);
     assert_ne!(first.my_slot_idx, second.my_slot_idx);
-    assert_ne!(first.start_event, second.start_event);
+    assert_ne!(first.start_event.load(Ordering::Relaxed), second.start_event.load(Ordering::Relaxed));
     assert_eq!(c.inner.shmem.active_workers.load(Ordering::Acquire), 2);
     assert_eq!(remaining(&c), 2);
     assert!(calls().contains(&Call::EventCreate(101)));
@@ -853,7 +864,7 @@ fn retirement_releases_timing_without_losing_card_allocation_ownership() {
     crate::externed_api::set_context(101);
     submit(&c, 1001);
     let original = c.context_timing(101);
-    let old_start = original.start_event;
+    let old_start = original.start_event.load(Ordering::Relaxed);
     clear_calls();
     c.retire_context(101);
     assert!(calls().is_empty(), "destroyed contexts must not receive runtime calls");
@@ -865,7 +876,7 @@ fn retirement_releases_timing_without_losing_card_allocation_ownership() {
     submit(&c, 1002); // CANN reused the context handle for a new context.
     let fresh = c.context_timing(101);
     assert!(!Arc::ptr_eq(&fresh, &original));
-    assert_ne!(old_start, fresh.start_event);
+    assert_ne!(old_start, fresh.start_event.load(Ordering::Relaxed));
     c.post_free_hbm(777, RT_ERROR_NONE);
     assert_eq!(0, c.inner.shmem.memory_used.load(Ordering::Acquire));
 }
@@ -1078,7 +1089,7 @@ fn timing_report_uses_the_device_start_after_queued_work() {
     submit(&c, 6);
     let slot = &c.inner.shmem.reports[0];
     slot.cpu_start_us.store(1000, Ordering::Relaxed);
-    set_event_timestamp(timing(&c).start_event, 4000);
+    set_event_timestamp(timing(&c).start_event.load(Ordering::Relaxed), 4000);
     close_batch(&c);
     wait_until(|| c.inner.shmem.reported_count.load(Ordering::Acquire) == 1);
     assert_eq!(slot.cpu_start_us.load(Ordering::Acquire), shmem::REPORT_DEVICE_CLOCK | 4000);
@@ -1090,12 +1101,32 @@ fn inconsistent_device_timestamp_units_only_report_elapsed_time() {
     use crate::externed_api::set_event_timestamp;
     let c = client(1, false);
     submit(&c, 6);
-    set_event_timestamp(timing(&c).start_event, 4000);
+    set_event_timestamp(timing(&c).start_event.load(Ordering::Relaxed), 4000);
     set_event_timestamp(100, 600_000);
     close_batch(&c);
     wait_until(|| c.inner.shmem.reported_count.load(Ordering::Acquire) == 1);
     let slot = &c.inner.shmem.reports[0];
     assert_eq!(slot.cpu_start_us.load(Ordering::Acquire), shmem::REPORT_ELAPSED_ONLY);
+    assert_eq!(slot.duration_us.load(Ordering::Acquire), 2500);
+}
+
+#[test]
+fn start_event_creation_retries_in_the_next_batch() {
+    let c = client(1, false);
+    crate::externed_api::set_context(101);
+    crate::externed_api::FAIL_NEXT_EVENT_CREATE.store(true, Ordering::Relaxed);
+    submit(&c, 6);
+    let timing = c.context_timing(101);
+    let slot = &c.inner.shmem.reports[timing.my_slot_idx];
+    close_batch(&c);
+    wait_until(|| c.inner.shmem.reported_count.load(Ordering::Acquire) == 1);
+    assert_eq!(slot.duration_us.load(Ordering::Acquire), 0);
+
+    start_batch(&c, 43, 1);
+    submit(&c, 6);
+    close_batch(&c);
+    wait_until(|| c.inner.shmem.reported_count.load(Ordering::Acquire) == 1);
+    assert_eq!(slot.batch_id.load(Ordering::Acquire), 43);
     assert_eq!(slot.duration_us.load(Ordering::Acquire), 2500);
 }
 
@@ -1167,14 +1198,17 @@ fn graph_update_rechecks_waiter_even_when_wake_precedes_futex() {
 
     let c = client(0, false);
     c.inner.shmem.state.store(STATE_IDLE, Ordering::Release);
-    observed::WAIT_BARRIERS.set((Barrier::new(2), Barrier::new(2))).unwrap();
-    let (reached, resume) = observed::WAIT_BARRIERS.get().unwrap();
+    let (reached, resume) = observed::pause_first_wait();
     let (updated, updated_thread) = waiting_thread(c.clone(), 6);
-    reached.wait();
+    reached
+        .recv_timeout(Duration::from_secs(2))
+        .expect("stream 6 did not reach the futex wait");
     let (unrelated, unrelated_thread) = waiting_thread(c.clone(), 7);
 
     assert_eq!(c.graph_task_update(|| StreamIdentity::new(6, 0), true, || 0), 0);
-    resume.wait();
+    resume
+        .send(())
+        .expect("stream 6 stopped waiting before the Graph update");
     updated.recv_timeout(Duration::from_secs(2)).expect("Graph update must let stream 6 bypass a missed wake");
     updated_thread.join().unwrap();
     assert!(unrelated.try_recv().is_err(), "stream 7 still needs admission");

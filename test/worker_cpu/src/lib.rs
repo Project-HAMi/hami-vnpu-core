@@ -91,6 +91,7 @@ pub mod externed_api {
     static EVENT_STREAMS: LazyLock<Mutex<HashMap<u64, u64>>> = LazyLock::new(Mutex::default);
     static EVENT_TIMESTAMPS: LazyLock<Mutex<HashMap<u64, u64>>> = LazyLock::new(Mutex::default);
     static PENDING_STREAMS: LazyLock<Mutex<HashSet<u64>>> = LazyLock::new(Mutex::default);
+    static COMPLETED_EVENTS: LazyLock<Mutex<HashSet<u64>>> = LazyLock::new(Mutex::default);
     static UPDATING_STREAMS: LazyLock<Mutex<HashSet<u64>>> = LazyLock::new(Mutex::default);
     fn track_resource(handle: u64) { OWNERS.lock().unwrap().insert(handle, CONTEXT.get()); }
     fn check_resource(handle: u64) {
@@ -100,6 +101,7 @@ pub mod externed_api {
     }
     static NEXT: AtomicU64 = AtomicU64::new(100);
     pub static CAPTURE_STATUS: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+    pub static FAIL_NEXT_EVENT_CREATE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
     pub static FAIL_QUERY: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
     pub static QUERY_UNAVAILABLE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
     pub static ELAPSED_BITS: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(2.5f32.to_bits());
@@ -114,6 +116,9 @@ pub mod externed_api {
     }
     pub unsafe fn rtEventCreate(out: *mut u64) -> usize { unsafe { *out = NEXT.fetch_add(1,Ordering::Relaxed); } track_resource(unsafe { *out }); trace(Call::EventCreate(CONTEXT.get())); 0 }
     pub unsafe fn create_measurement_event(out: *mut u64) -> i32 {
+        if FAIL_NEXT_EVENT_CREATE.swap(false, Ordering::Relaxed) {
+            return 17;
+        }
         unsafe { rtEventCreate(out) as i32 }
     }
     pub unsafe fn rtEventRecord(event: u64, stream: u64) -> usize {
@@ -123,8 +128,9 @@ pub mod externed_api {
         trace(Call::Record(event, stream));
         let mut events = EVENT_STREAMS.lock().unwrap();
         if let Some(previous) = events.get(&event) {
-            assert!(!PENDING_STREAMS.lock().unwrap().contains(previous), "re-recorded an unfinished event");
+            assert!(!event_pending(event, *previous), "re-recorded an unfinished event");
         }
+        COMPLETED_EVENTS.lock().unwrap().remove(&event);
         events.insert(event, stream);
         0
     }
@@ -133,6 +139,13 @@ pub mod externed_api {
     }
     pub fn complete_stream(stream: u64) {
         PENDING_STREAMS.lock().unwrap().remove(&stream);
+    }
+    pub fn complete_event(event: u64) {
+        COMPLETED_EVENTS.lock().unwrap().insert(event);
+    }
+    fn event_pending(event: u64, stream: u64) -> bool {
+        PENDING_STREAMS.lock().unwrap().contains(&stream)
+            && !COMPLETED_EVENTS.lock().unwrap().contains(&event)
     }
     pub fn begin_task_update(stream: u64) {
         assert!(UPDATING_STREAMS.lock().unwrap().insert(stream));
@@ -150,7 +163,7 @@ pub mod externed_api {
             return Err(17);
         }
         let stream = EVENT_STREAMS.lock().unwrap().get(&event).copied().expect("query before event record");
-        Ok(!PENDING_STREAMS.lock().unwrap().contains(&stream))
+        Ok(!event_pending(event, stream))
     }
     pub unsafe fn rtStreamSynchronize(stream: u64) -> i32 { check_resource(stream); trace(Call::StreamSync(stream)); 0 }
     pub unsafe fn rtDeviceSynchronize() -> i32 { trace(Call::DeviceSync); 0 }
