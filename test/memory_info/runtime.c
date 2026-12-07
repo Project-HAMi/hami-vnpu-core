@@ -1,6 +1,7 @@
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
+#include <string.h>
 
 #define MIB ((size_t)1024 * 1024)
 static unsigned queries, device_queries;
@@ -10,11 +11,15 @@ unsigned fake_queries(void) { return queries; }
 unsigned fake_device_queries(void) { return device_queries; }
 uint64_t fake_last_kind(void) { return last_kind; }
 
+static unsigned logical_device(void) {
+    const char *value = getenv("FAKE_DEVICE");
+    return value ? (unsigned)atoi(value) : 0;
+}
+
 int rtGetDevice(int *device) {
     ++device_queries;
     if (getenv("FAKE_NO_DEVICE")) return 107001;
-    const char *value = getenv("FAKE_DEVICE");
-    *device = value ? atoi(value) : 0;
+    *device = (int)logical_device();
     return 0;
 }
 
@@ -81,14 +86,35 @@ int aclrtMalloc(void **output, size_t size, int policy) {
     return allocate(output);
 }
 
+/* The fake native allocator accepts the current driver ID or its visible ordinal. */
+static int validate_malloc_config(uint64_t config) {
+    if (!config) return 0;
+    struct { const uint32_t *attrs; size_t count; } cfg;
+    memcpy(&cfg, (const void *)(uintptr_t)config, sizeof(cfg));
+    if (cfg.count && !cfg.attrs) return 107001;
+    unsigned logical = logical_device();
+    unsigned driver_id = logical + 1;
+    unsigned configured = driver_id;
+    for (size_t i = 0; i < cfg.count; ++i) {
+        if (cfg.attrs[i * 3] == 2) configured = cfg.attrs[i * 3 + 1];
+    }
+    return configured == driver_id || configured == logical ? 0 : 107001;
+}
+
 uint64_t rtMemAlloc(uint64_t output, uint64_t size, uint32_t policy,
                     uint32_t flags, uint64_t config) {
-    (void)size; (void)policy; (void)flags; (void)config;
+    (void)size; (void)policy; (void)flags;
+    int result = validate_malloc_config(config);
+    if (result) return (uint64_t)result;
     return (uint64_t)allocate((void **)(uintptr_t)output);
 }
 
 int aclrtMallocWithCfg(void **output, size_t size, int policy, void *config) {
     return (int)rtMemAlloc((uintptr_t)output, size, (uint32_t)policy, 0, (uintptr_t)config);
+}
+
+int aclrtMallocForTaskScheduler(void **output, size_t size, int policy, void *config) {
+    return (int)rtMemAlloc((uintptr_t)output, size, (uint32_t)policy, 1, (uintptr_t)config);
 }
 
 int aclrtFree(void *address) {

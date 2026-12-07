@@ -15,6 +15,7 @@ extern uint64_t rtMemGetInfoEx(uint64_t, size_t *, size_t *);
 extern int aclrtGetMemInfo(int, size_t *, size_t *);
 extern int aclrtMalloc(void **, size_t, int);
 extern int aclrtMallocWithCfg(void **, size_t, int, void *);
+extern int aclrtMallocForTaskScheduler(void **, size_t, int, void *);
 extern int aclrtMallocPhysical(void **, size_t, const void *, uint64_t);
 extern int aclrtFree(void *);
 extern int aclrtFreeWithDevSync(void *);
@@ -81,6 +82,32 @@ static void expect_free(size_t mib) {
     assert(free == mib * MIB && total == 4096 * MIB);
 }
 
+/* Driver ID 1 belongs to visible device 0, while visible device 1 is another card. */
+static void test_configured_allocations(void) {
+    int (*const allocators[])(void **, size_t, int, void *) = {
+        aclrtMallocWithCfg, aclrtMallocForTaskScheduler,
+    };
+    uint32_t attr[] = {2, 0, 0};
+    struct { uint32_t *attrs; size_t count; } config = {attr, 1};
+    for (size_t i = 0; i < sizeof allocators / sizeof allocators[0]; ++i) {
+        void *allocation = NULL;
+        attr[1] = 2;
+        assert(allocators[i](&allocation, 3072 * MIB, 0, &config) == 107001);
+        assert(!allocation);
+        expect_free(3968);
+
+        attr[1] = 1;
+        assert(allocators[i](&allocation, 3072 * MIB, 0, &config) == 0);
+        expect_free(896);
+        assert(setenv("FAKE_DEVICE", "1", 1) == 0);
+        expect_free(3968);
+        assert(aclrtFreeWithDevSync(allocation) == 0);
+        expect_free(3968);
+        assert(setenv("FAKE_DEVICE", "0", 1) == 0);
+        expect_free(3968);
+    }
+}
+
 static void test_allocations(void) {
     void *allocation = NULL, *denied = NULL;
     assert(aclrtMalloc(&allocation, 3072 * MIB, 0) == 0);
@@ -97,17 +124,7 @@ static void test_allocations(void) {
     assert(aclrtMalloc(&denied, 3072 * MIB, 0) == 456);
     expect_free(3968);
 
-    uint32_t attr[] = {2, 1, 0};
-    struct { uint32_t *attrs; size_t count; } config = {attr, 1};
-    assert(aclrtMallocWithCfg(&allocation, 3072 * MIB, 0, &config) == 0);
-    expect_free(3968);
-    assert(setenv("FAKE_DEVICE", "1", 1) == 0);
-    expect_free(896);
-    assert(setenv("FAKE_DEVICE", "0", 1) == 0);
-    assert(aclrtFreeWithDevSync(allocation) == 0);
-    assert(setenv("FAKE_DEVICE", "1", 1) == 0);
-    expect_free(3968);
-    assert(setenv("FAKE_DEVICE", "0", 1) == 0);
+    test_configured_allocations();
 
     struct { uint32_t kind, allocation, attr, device, location; uint64_t reserve; } port = {
         .device = 1, .location = 1,

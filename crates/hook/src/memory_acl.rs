@@ -46,13 +46,7 @@ macro_rules! configured_allocators {
                 if output.is_null() || size == 0 || !limiter::config::vnpu_configuration_requested() {
                     return native() as i32;
                 }
-                match unsafe { memory::configured_device(config as u64) } {
-                    Ok(Some(device)) => memory::allocate_on_device(
-                        output as u64, size as u64, device, AllocationKind::Virtual, false, native,
-                    ) as i32,
-                    Ok(None) => memory::allocate_virtual(output as u64, size as u64, false, native) as i32,
-                    Err(()) => native() as i32,
-                }
+                memory::allocate_virtual(output as u64, size as u64, false, native) as i32
             }
         )+
     };
