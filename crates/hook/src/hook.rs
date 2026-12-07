@@ -1,7 +1,6 @@
 #![allow(non_snake_case)]
 use std::ffi::c_void;
 
-use limiter::externed_api::{RT_ERROR_MEMORY_ALLOCATION, RT_ERROR_NONE};
 use limiter::worker::AllocationKind;
 
 #[unsafe(no_mangle)]
@@ -206,68 +205,33 @@ pub extern "C" fn rtMemAlloc(devPtr: u64, size: u64, policy: u32, flags: u32, cf
     })
 }
 
+// CANN's legacy physical property begins with the memory side and logical device.
 #[unsafe(no_mangle)]
 pub extern "C" fn rtMallocPhysical(handle: u64, size: u64, prop: u64, flags: u64) -> u64 {
-    // rtDrvMemProp_t in CANN 8.5.2 begins with uint32 side, uint32 devid.
-    // Device memory is side=1, and devid is the target logical ordinal. ACL's
-    // public physical-memory property has a DIFFERENT layout.
-    let target = if prop != 0 {
-        let prefix = unsafe { std::ptr::read_unaligned(prop as *const [u32; 2]) };
-        (prefix[0] == 1)
-            .then_some(prefix[1])
-            .filter(|id| *id <= i32::MAX as u32)
-            .filter(|id| {
-                let mut physical = 0;
-                unsafe { limiter::externed_api::rtGetDevicePhyIdByIndex(*id, &mut physical) == 0 }
-            })
-    } else {
-        None
-    };
-    let Some(target) = target else {
-        // Host allocations and invalid/null properties retain native validation.
-        return passthrough!(
+    let native = || {
+        passthrough!(
             "rtMallocPhysical",
             (u64, u64, u64, u64),
             handle,
             size,
             prop,
             flags
-        );
+        )
     };
-    let client = crate::npu_limiter_for_device(target as i32);
-    if client.is_hbm_limited() {
-        if client.check_memory_quota(size) == 0 {
-            let ret = passthrough!(
-                "rtMallocPhysical",
-                (u64, u64, u64, u64),
-                handle,
-                size,
-                prop,
-                flags
-            );
-            if ret == RT_ERROR_NONE {
-                // malloc successfully
-                let actual_handle = unsafe { *(handle as *const u64) };
-                client.post_alloc_hbm_kind(actual_handle, size, ret, AllocationKind::Physical);
-                return RT_ERROR_NONE;
-            } else {
-                // malloc failed
-                client.post_alloc_hbm_kind(0, size, ret, AllocationKind::Physical);
-                return RT_ERROR_MEMORY_ALLOCATION;
-            }
-        } else {
-            return RT_ERROR_MEMORY_ALLOCATION;
-        }
+    if handle == 0 || size == 0 || prop == 0 {
+        return native();
     }
-
-    passthrough!(
-        "rtMallocPhysical",
-        (u64, u64, u64, u64),
-        handle,
-        size,
-        prop,
-        flags
-    )
+    let [side, device] = unsafe { std::ptr::read_unaligned(prop as *const [u32; 2]) };
+    if side != 1 {
+        return native();
+    }
+    let Some(device) = i32::try_from(device)
+        .ok()
+        .and_then(crate::memory::valid_device)
+    else {
+        return native();
+    };
+    crate::memory::allocate_on_device(handle, size, device, AllocationKind::Physical, true, native)
 }
 
 // CANN's runtime ABI takes the mapped VA first, then the output handle.
@@ -303,45 +267,22 @@ pub extern "C" fn rtsFree(ptr: u64) -> u64 {
 
 #[unsafe(no_mangle)]
 /// # Safety
-/// `free` and `total` must satisfy the CANN API's writable output-pointer contract.
+/// The output pointers must satisfy the CANN API's writable output contract.
 pub unsafe extern "C" fn rtMemGetInfoEx(
     memInfoType: u64,
     free: *mut usize,
     total: *mut usize,
 ) -> u64 {
-    let configured = limiter::config::vnpu_configuration_requested();
-    if configured {
-        limiter::config::validate_requested_limits()
-            .unwrap_or_else(|error| crate::spatial::fatal(&error));
-        let _ = crate::spatial::enabled(); // Preserve the spatial fork guard.
-    }
-    // CANN owns memory-type mapping, pool availability and output validation.
-    // A quota must not turn an unsupported pool or native error into success.
-    let result = passthrough!(
-        "rtMemGetInfoEx",
-        (u64, *mut usize, *mut usize),
-        memInfoType,
-        free,
-        total
-    );
-    if result != RT_ERROR_NONE || !configured {
-        return result;
-    }
-    let mut logical = -1;
-    if unsafe { limiter::externed_api::rtGetDevice(&mut logical) } == 0 && logical >= 0 {
-        // GE queries memory before its compute device object exists. Resolve
-        // only the quota here; device/context selection still applies budgets.
-        let client = crate::npu_limiter_for_device(logical);
-        if client.is_hbm_limited() {
-            let (mut quota_free, mut quota_total) = (0, 0);
-            unsafe {
-                client.get_hbm_info(&mut quota_free, &mut quota_total);
-                *free = (*free).min(quota_free);
-                *total = (*total).min(quota_total);
-            }
-        }
-    }
-    result
+    let native = || {
+        passthrough!(
+            "rtMemGetInfoEx",
+            (u64, *mut usize, *mut usize),
+            memInfoType,
+            free,
+            total
+        )
+    };
+    unsafe { crate::memory::query_hbm(free, total, native) }
 }
 
 // ACL ABI from CANN 9.1 acl_rt.h; resource enums and aclError are C ints.

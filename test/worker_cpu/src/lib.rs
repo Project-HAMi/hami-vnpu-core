@@ -33,10 +33,13 @@ pub fn npu_limiter() -> &'static worker::SchedulerClient {
     npu_limiter_for_device(externed_api::current_device())
 }
 pub fn npu_limiter_for_device(logical: i32) -> &'static worker::SchedulerClient {
-    match logical {
+    client_for_physical(logical as u32)
+}
+fn client_for_physical(physical: u32) -> &'static worker::SchedulerClient {
+    match physical {
         0 => CLIENT.get().expect("test client not installed"),
         1 => DEVICE_ONE.get().expect("target card client not installed"),
-        _ => panic!("invalid test logical device"),
+        _ => panic!("invalid test physical device"),
     }
 }
 pub(crate) fn measurement_clients(device: Option<i32>) -> Vec<&'static worker::SchedulerClient> {
