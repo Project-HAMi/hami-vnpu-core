@@ -30,14 +30,8 @@ fn clients() -> &'static Clients {
 }
 
 fn physical_device(logical: i32) -> u32 {
-    let mut physical = 0;
-    if logical < 0
-        || unsafe { limiter::externed_api::rtGetDevicePhyIdByIndex(logical as u32, &mut physical) }
-            != 0
-    {
-        fatal("cannot identify the physical NPU");
-    }
-    physical
+    memory::resolve_physical_device(logical)
+        .unwrap_or_else(|| fatal("cannot identify the physical NPU"))
 }
 
 fn current_physical_device() -> u32 {

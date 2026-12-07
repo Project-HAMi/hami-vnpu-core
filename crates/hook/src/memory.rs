@@ -198,10 +198,14 @@ const _: () = {
     assert!(std::mem::size_of::<MallocConfig>() == 16);
 };
 
-pub(crate) fn valid_device(logical: i32) -> Option<i32> {
+pub(crate) fn resolve_physical_device(logical: i32) -> Option<u32> {
     let mut physical = 0;
     (logical >= 0 && unsafe { rtGetDevicePhyIdByIndex(logical as u32, &mut physical) } == 0)
-        .then_some(logical)
+        .then_some(physical)
+}
+
+pub(crate) fn valid_device(logical: i32) -> Option<i32> {
+    resolve_physical_device(logical).map(|_| logical)
 }
 
 pub(crate) fn current_device() -> Option<i32> {
@@ -249,8 +253,8 @@ pub(crate) unsafe fn query_hbm(
     if configured {
         limiter::config::validate_requested_limits()
             .unwrap_or_else(|error| crate::spatial::fatal(&error));
-        let _ = crate::spatial::enabled();
     }
+    let spatial = configured && crate::spatial::enabled();
     let result = native();
     if result != RT_ERROR_NONE
         || !configured
@@ -261,16 +265,23 @@ pub(crate) unsafe fn query_hbm(
         return result;
     }
     let mut logical = -1;
-    if unsafe { rtGetDevice(&mut logical) } == 0 && logical >= 0 {
-        let _initializing = Initializing::enter();
-        let client = crate::npu_limiter_for_device(logical);
-        if client.is_hbm_limited() {
-            let (mut quota_free, mut quota_total) = (0, 0);
-            unsafe {
-                client.get_hbm_info(&mut quota_free, &mut quota_total);
-                *free = (*free).min(quota_free);
-                *total = (*total).min(quota_total);
-            }
+    if unsafe { rtGetDevice(&mut logical) } != 0 {
+        return result;
+    }
+    let _initializing = Initializing::enter();
+    let Some(physical) = resolve_physical_device(logical) else {
+        return result;
+    };
+    if spatial {
+        crate::spatial::mark_device_use();
+    }
+    let client = crate::client_for_physical(physical);
+    if client.is_hbm_limited() {
+        let (mut quota_free, mut quota_total) = (0, 0);
+        unsafe {
+            client.get_hbm_info(&mut quota_free, &mut quota_total);
+            *free = (*free).min(quota_free);
+            *total = (*total).min(quota_total);
         }
     }
     result
