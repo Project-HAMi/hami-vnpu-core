@@ -116,11 +116,16 @@ impl NormalTokens {
 #[derive(Debug)]
 pub struct LocalWorkerReport {
     pub batch_id: AtomicU64,
-    pub cpu_start_us: AtomicU64, // CLOCK_MONOTONIC microseconds
+    // The high bits identify the clock without changing the shared-memory layout.
+    pub cpu_start_us: AtomicU64,
     pub duration_us: AtomicU64,
     pub occupied: AtomicU32,
     pub pid: AtomicI32,
 }
+
+pub(crate) const REPORT_DEVICE_CLOCK: u64 = 1 << 63;
+pub(crate) const REPORT_ELAPSED_ONLY: u64 = 1 << 62;
+pub(crate) const REPORT_CLOCK_MASK: u64 = REPORT_DEVICE_CLOCK | REPORT_ELAPSED_ONLY;
 
 /// One atomic owner lets a reaper distinguish separate lifetimes of a reused
 /// PID. The low word is still the signed PID read by the device plugin.

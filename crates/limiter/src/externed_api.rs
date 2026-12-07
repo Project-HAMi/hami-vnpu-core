@@ -20,18 +20,71 @@ macro_rules! runtime_apis {
 }
 
 runtime_apis! {
-    rtStreamCreate(stream: *mut u64, priority: i32) -> i32;
-    rtEventCreate(evt: *mut u64) -> usize;
     rtEventRecord(evt: u64, stm: u64) -> usize;
-    rtStreamWaitEvent(stream: u64, event: u64) -> usize;
-    rtStreamSynchronize(stream: u64) -> i32;
     rtEventElapsedTime(time_interval: *mut f32, start_event: u64, end_event: u64) -> usize;
     rtSetDevice(device: i32) -> i32;
     rtGetDevice(device: *mut i32) -> i32;
     rtGetDevicePhyIdByIndex(device: u32, physical: *mut u32) -> i32;
     rtCtxGetCurrent(context: *mut u64) -> i32;
-    rtDeviceSynchronize() -> i32;
+    rtCtxSetCurrent(context: u64) -> i32;
     rtStreamGetCaptureInfo(stream: u64, status: *mut u32, model: *mut u64) -> i32;
+}
+
+const ACL_EVENT_TIME_LINE: u32 = 0x8;
+const ACL_EVENT_RECORDED_STATUS_NOT_READY: i32 = 0;
+const ACL_EVENT_RECORDED_STATUS_COMPLETE: i32 = 1;
+
+/// # Safety
+/// The caller must have bound the context that owns the stream on this thread.
+pub unsafe fn current_default_stream() -> Option<u64> {
+    type Real = unsafe extern "C" fn(*mut u64) -> i32;
+    static REAL: AtomicPtr<libc::c_void> = AtomicPtr::new(std::ptr::null_mut());
+    let address = crate::dynamic::resolve_sdk_symbol(&REAL, c"aclrtCtxGetCurrentDefaultStream")?;
+    let real: Real = unsafe { std::mem::transmute(address) };
+    let mut stream = 0;
+    (unsafe { real(&mut stream) } == 0 && stream != 0).then_some(stream)
+}
+
+/// # Safety
+/// The output must point to writable storage for an event in the calling thread's current context.
+pub unsafe fn create_measurement_event(event: *mut u64) -> i32 {
+    type Real = unsafe extern "C" fn(*mut u64, u32) -> i32;
+    static REAL: AtomicPtr<libc::c_void> = AtomicPtr::new(std::ptr::null_mut());
+    let Some(address) = crate::dynamic::resolve_sdk_symbol(&REAL, c"aclrtCreateEventExWithFlag")
+    else {
+        return libc::ENOSYS;
+    };
+    let real: Real = unsafe { std::mem::transmute(address) };
+    unsafe { real(event, ACL_EVENT_TIME_LINE) }
+}
+
+/// # Safety
+/// The event must have been recorded successfully in the calling thread's current context.
+pub unsafe fn query_event_status(event: u64) -> Result<bool, i32> {
+    type Real = unsafe extern "C" fn(u64, *mut i32) -> i32;
+    static REAL: AtomicPtr<libc::c_void> = AtomicPtr::new(std::ptr::null_mut());
+    let Some(address) = crate::dynamic::resolve_sdk_symbol(&REAL, c"aclrtQueryEventStatus") else {
+        return Err(libc::ENOSYS);
+    };
+    let real: Real = unsafe { std::mem::transmute(address) };
+    let mut status = ACL_EVENT_RECORDED_STATUS_NOT_READY;
+    match unsafe { real(event, &mut status) } {
+        0 if status == ACL_EVENT_RECORDED_STATUS_COMPLETE => Ok(true),
+        0 if status == ACL_EVENT_RECORDED_STATUS_NOT_READY => Ok(false),
+        0 => Err(libc::EINVAL),
+        code => Err(code),
+    }
+}
+
+/// # Safety
+/// The event must be complete and belong to the calling thread's current context.
+pub unsafe fn event_timestamp(event: u64) -> Option<u64> {
+    type Real = unsafe extern "C" fn(u64, *mut u64) -> i32;
+    static REAL: AtomicPtr<libc::c_void> = AtomicPtr::new(std::ptr::null_mut());
+    let address = crate::dynamic::resolve_sdk_symbol(&REAL, c"aclrtEventGetTimestamp")?;
+    let real: Real = unsafe { std::mem::transmute(address) };
+    let mut timestamp = 0;
+    (unsafe { real(event, &mut timestamp) } == 0).then_some(timestamp)
 }
 
 // RT ERROR CODE

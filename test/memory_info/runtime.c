@@ -1,6 +1,7 @@
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
+#include <string.h>
 
 #define MIB ((size_t)1024 * 1024)
 static unsigned queries, device_queries;
@@ -10,11 +11,15 @@ unsigned fake_queries(void) { return queries; }
 unsigned fake_device_queries(void) { return device_queries; }
 uint64_t fake_last_kind(void) { return last_kind; }
 
+static unsigned logical_device(void) {
+    const char *value = getenv("FAKE_DEVICE");
+    return value ? (unsigned)atoi(value) : 0;
+}
+
 int rtGetDevice(int *device) {
     ++device_queries;
     if (getenv("FAKE_NO_DEVICE")) return 107001;
-    const char *value = getenv("FAKE_DEVICE");
-    *device = value ? atoi(value) : 0;
+    *device = (int)logical_device();
     return 0;
 }
 
@@ -24,7 +29,7 @@ int rtGetDevicePhyIdByIndex(unsigned logical, unsigned *physical) {
     return 0;
 }
 
-uint64_t rtMemGetInfoEx(uint64_t kind, size_t *free, size_t *total) {
+static uint64_t mem_info(uint64_t kind, size_t *free, size_t *total) {
     ++queries;
     last_kind = kind;
     if (!free || !total) return 101;
@@ -42,6 +47,112 @@ uint64_t rtMemGetInfoEx(uint64_t kind, size_t *free, size_t *total) {
             *total = 444;
             return kind == 10 ? 207000 : 107001;
     }
+}
+
+uint64_t rtMemGetInfoEx(uint64_t kind, size_t *free, size_t *total) {
+    return mem_info(kind, free, total);
+}
+
+int aclrtGetMemInfo(int kind, size_t *free, size_t *total) {
+    return (int)mem_info((uint64_t)kind, free, total);
+}
+
+static unsigned allocations;
+static int next_alloc_error, next_free_error, physical_alias;
+
+unsigned fake_allocations(void) { return allocations; }
+void fake_fail_alloc(int error) { next_alloc_error = error; }
+void fake_fail_free(int error) { next_free_error = error; }
+void fake_physical_alias(int enabled) { physical_alias = enabled; }
+
+static int allocate(void **output) {
+    if (next_alloc_error) {
+        int result = next_alloc_error;
+        next_alloc_error = 0;
+        return result;
+    }
+    *output = (void *)(uintptr_t)(4096 * ++allocations);
+    return 0;
+}
+
+static int release(void) {
+    int result = next_free_error;
+    next_free_error = 0;
+    return result;
+}
+
+int aclrtMalloc(void **output, size_t size, int policy) {
+    (void)size; (void)policy;
+    return allocate(output);
+}
+
+/* The fake native allocator accepts the current driver ID or its visible ordinal. */
+static int validate_malloc_config(uint64_t config) {
+    if (!config) return 0;
+    struct { const uint32_t *attrs; size_t count; } cfg;
+    memcpy(&cfg, (const void *)(uintptr_t)config, sizeof(cfg));
+    if (cfg.count && !cfg.attrs) return 107001;
+    unsigned logical = logical_device();
+    unsigned driver_id = logical + 1;
+    unsigned configured = driver_id;
+    for (size_t i = 0; i < cfg.count; ++i) {
+        if (cfg.attrs[i * 3] == 2) configured = cfg.attrs[i * 3 + 1];
+    }
+    return configured == driver_id || configured == logical ? 0 : 107001;
+}
+
+uint64_t rtMemAlloc(uint64_t output, uint64_t size, uint32_t policy,
+                    uint32_t flags, uint64_t config) {
+    (void)size; (void)policy; (void)flags;
+    int result = validate_malloc_config(config);
+    if (result) return (uint64_t)result;
+    return (uint64_t)allocate((void **)(uintptr_t)output);
+}
+
+int aclrtMallocWithCfg(void **output, size_t size, int policy, void *config) {
+    return (int)rtMemAlloc((uintptr_t)output, size, (uint32_t)policy, 0, (uintptr_t)config);
+}
+
+int aclrtMallocForTaskScheduler(void **output, size_t size, int policy, void *config) {
+    return (int)rtMemAlloc((uintptr_t)output, size, (uint32_t)policy, 1, (uintptr_t)config);
+}
+
+int aclrtFree(void *address) {
+    (void)address;
+    return release();
+}
+
+uint64_t rtFree(uint64_t address) {
+    (void)address;
+    return (uint64_t)release();
+}
+
+int aclrtFreeWithDevSync(void *address) {
+    return (int)rtFree((uintptr_t)address);
+}
+
+uint64_t rtMallocPhysical(uint64_t output, uint64_t size, uint64_t prop, uint64_t flags) {
+    (void)size; (void)prop; (void)flags;
+    return (uint64_t)allocate((void **)(uintptr_t)output);
+}
+
+int aclrtMallocPhysical(void **handle, size_t size, const void *prop, uint64_t flags) {
+    if (physical_alias) {
+        const uint32_t *acl_prop = prop;
+        uint32_t runtime_prop[] = {1, acl_prop[3]};
+        return (int)rtMallocPhysical((uintptr_t)handle, size, (uintptr_t)runtime_prop, flags);
+    }
+    return allocate(handle);
+}
+
+int aclrtMemRetainAllocationHandle(void *address, void **handle) {
+    *handle = address;
+    return 0;
+}
+
+int aclrtFreePhysical(void *handle) {
+    (void)handle;
+    return release();
 }
 
 /* A memory query must not create compute resources or apply spatial budgets. */

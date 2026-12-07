@@ -30,14 +30,8 @@ fn clients() -> &'static Clients {
 }
 
 fn physical_device(logical: i32) -> u32 {
-    let mut physical = 0;
-    if logical < 0
-        || unsafe { limiter::externed_api::rtGetDevicePhyIdByIndex(logical as u32, &mut physical) }
-            != 0
-    {
-        fatal("cannot identify the physical NPU");
-    }
-    physical
+    memory::resolve_physical_device(logical)
+        .unwrap_or_else(|| fatal("cannot identify the physical NPU"))
 }
 
 fn current_physical_device() -> u32 {
@@ -118,6 +112,38 @@ fn client_for_physical(physical: u32) -> &'static SchedulerClient {
     })
 }
 
+/// Find existing clients in physical-device order when a destroy has no known owner.
+pub(crate) fn measurement_clients(device: Option<i32>) -> Vec<&'static SchedulerClient> {
+    let Some(clients) = CLIENTS.get(std::process::id()) else {
+        return Vec::new();
+    };
+    let physical = device.and_then(|device| {
+        let mut physical = 0;
+        (device >= 0
+            && unsafe {
+                limiter::externed_api::rtGetDevicePhyIdByIndex(device as u32, &mut physical)
+            } == 0)
+            .then_some(physical)
+    });
+    let devices = clients
+        .devices
+        .lock()
+        .unwrap_or_else(|_| fatal("client registry lock poisoned"));
+    if let Some(physical) = physical {
+        return devices
+            .get(&physical)
+            .and_then(|entry| entry.client.get())
+            .into_iter()
+            .collect();
+    }
+    let mut clients: Vec<_> = devices
+        .iter()
+        .filter_map(|(&physical, entry)| entry.client.get().map(|client| (physical, client)))
+        .collect();
+    clients.sort_unstable_by_key(|&(physical, _)| physical);
+    clients.into_iter().map(|(_, client)| client).collect()
+}
+
 /// Claim the allocation on its original card before native code may free/reuse
 /// its handle. Never initialize another card's client during a free.
 pub(crate) fn claim_hbm_free(handle: u64, kind: AllocationKind) -> Option<HbmFreeTicket> {
@@ -171,18 +197,24 @@ pub(crate) fn retire_context(context: u64) {
     }
 }
 
-fn missing_runtime_symbol(name: &str) -> u64 {
+fn missing_runtime_symbol<T>(name: &str, fallback: T) -> T {
     if limiter::config::vnpu_configuration_requested() {
         fatal(&format!("cannot find original function: {name}"));
     }
     log::debug!("optional Ascend runtime symbol `{name}` is unavailable");
-    u64::MAX
+    fallback
 }
 
 macro_rules! passthrough {
     ($name:expr, ($($sig:tt)*), $($arg:expr),*) => {
+        passthrough!($name, ($($sig)*) -> u64, u64::MAX; $($arg),*)
+    };
+    ($name:expr, ($($sig:tt)*) -> $ret:ty, $($arg:expr),*) => {
+        passthrough!($name, ($($sig)*) -> $ret, u64::MAX as $ret; $($arg),*)
+    };
+    ($name:expr, ($($sig:tt)*) -> $ret:ty, $fallback:expr; $($arg:expr),*) => {
         {
-            type Real = unsafe extern "C" fn($($sig)*) -> u64;
+            type Real = unsafe extern "C" fn($($sig)*) -> $ret;
             static REAL: ::std::sync::atomic::AtomicPtr<libc::c_void> =
                 ::std::sync::atomic::AtomicPtr::new(::std::ptr::null_mut());
             let name = ::std::ffi::CStr::from_bytes_with_nul(concat!($name, "\0").as_bytes())
@@ -192,7 +224,7 @@ macro_rules! passthrough {
                     let real: Real = unsafe { ::std::mem::transmute(address) };
                     unsafe { real($($arg),*) }
                 }
-                None => crate::missing_runtime_symbol($name),
+                None => crate::missing_runtime_symbol($name, $fallback),
             }
         }
     };
@@ -201,6 +233,7 @@ macro_rules! passthrough {
 mod hook;
 mod host_args;
 mod memory;
+mod memory_acl;
 mod memory_extra;
 mod memory_physical;
 mod ownership;

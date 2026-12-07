@@ -177,9 +177,28 @@ fn report_aggregation_keeps_ordinary_interval_and_token_count() {
 }
 
 #[test]
+fn device_clock_reports_aggregate_without_legacy_host_timestamps() {
+    let m = manager(50.0, false, 500);
+    report(&m, 0, 7, REPORT_DEVICE_CLOCK | 4000, 2000);
+    report(&m, 1, 7, REPORT_DEVICE_CLOCK | 5000, 3000);
+    assert_eq!(m.aggregate_local_times(7, 13), (4000, 2));
+    report(&m, 1, 7, 1000, 3000);
+    assert_eq!(m.aggregate_local_times(7, 13), (0, 0));
+}
+
+#[test]
+fn elapsed_only_reports_can_time_just_one_participant() {
+    let m = manager(50.0, false, 500);
+    report(&m, 0, 7, REPORT_ELAPSED_ONLY, 2500);
+    assert_eq!(m.aggregate_local_times(7, 13), (2500, 1));
+    report(&m, 1, 7, REPORT_ELAPSED_ONLY, 2200);
+    assert_eq!(m.aggregate_local_times(7, 13), (0, 0));
+}
+
+#[test]
 fn overflowing_report_end_cannot_train_the_average() {
     let m = manager(50.0, false, 500);
-    report(&m, 0, 7, u64::MAX - 10, 20);
+    report(&m, 0, 7, 10, u64::MAX);
     assert_eq!(m.aggregate_local_times(7, 13), (0, 0));
 }
 

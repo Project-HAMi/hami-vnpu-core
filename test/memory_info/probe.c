@@ -13,6 +13,19 @@
 
 #define MIB (UINT64_C(1024) * 1024)
 extern uint64_t rtMemGetInfoEx(uint64_t, size_t *, size_t *);
+extern int aclrtGetMemInfo(int, size_t *, size_t *);
+extern int aclrtMalloc(void **, size_t, int);
+extern int aclrtMallocWithCfg(void **, size_t, int, void *);
+extern int aclrtMallocForTaskScheduler(void **, size_t, int, void *);
+extern int aclrtMallocPhysical(void **, size_t, const void *, uint64_t);
+extern int aclrtFree(void *);
+extern int aclrtFreeWithDevSync(void *);
+extern int aclrtFreePhysical(void *);
+extern int aclrtMemRetainAllocationHandle(void *, void **);
+extern unsigned fake_allocations(void);
+extern void fake_fail_alloc(int);
+extern void fake_fail_free(int);
+extern void fake_physical_alias(int);
 extern unsigned fake_queries(void);
 extern unsigned fake_device_queries(void);
 extern uint64_t fake_last_kind(void);
@@ -68,15 +81,92 @@ static void assert_supervisor_published(const char *base) {
     assert(!munmap(shm, 6768));
 }
 
+static void expect_free(size_t mib) {
+    size_t free = 0, total = 0;
+    assert(aclrtGetMemInfo(1, &free, &total) == 0);
+    assert(free == mib * MIB && total == 4096 * MIB);
+}
+
+/* Driver ID 1 belongs to visible device 0, while visible device 1 is another card. */
+static void test_configured_allocations(void) {
+    int (*const allocators[])(void **, size_t, int, void *) = {
+        aclrtMallocWithCfg, aclrtMallocForTaskScheduler,
+    };
+    uint32_t attr[] = {2, 0, 0};
+    struct { uint32_t *attrs; size_t count; } config = {attr, 1};
+    for (size_t i = 0; i < sizeof allocators / sizeof allocators[0]; ++i) {
+        void *allocation = NULL;
+        attr[1] = 2;
+        assert(allocators[i](&allocation, 3072 * MIB, 0, &config) == 107001);
+        assert(!allocation);
+        expect_free(3968);
+
+        attr[1] = 1;
+        assert(allocators[i](&allocation, 3072 * MIB, 0, &config) == 0);
+        expect_free(896);
+        assert(setenv("FAKE_DEVICE", "1", 1) == 0);
+        expect_free(3968);
+        assert(aclrtFreeWithDevSync(allocation) == 0);
+        expect_free(3968);
+        assert(setenv("FAKE_DEVICE", "0", 1) == 0);
+        expect_free(3968);
+    }
+}
+
+static void test_allocations(void) {
+    void *allocation = NULL, *denied = NULL;
+    assert(aclrtMalloc(&allocation, 3072 * MIB, 0) == 0);
+    assert(aclrtMalloc(&denied, 2048 * MIB, 0) == 207001);
+    assert(!denied && fake_allocations() == 1);
+    expect_free(896);
+
+    fake_fail_free(123);
+    assert(aclrtFree(allocation) == 123);
+    expect_free(896);
+    assert(aclrtFree(allocation) == 0);
+    expect_free(3968);
+    fake_fail_alloc(456);
+    assert(aclrtMalloc(&denied, 3072 * MIB, 0) == 456);
+    expect_free(3968);
+
+    test_configured_allocations();
+
+    struct { uint32_t kind, allocation, attr, device, location; uint64_t reserve; } port = {
+        .device = 1, .location = 1,
+    };
+    for (int alias = 0; alias <= 1; ++alias) {
+        void *retained = NULL;
+        fake_physical_alias(alias);
+        assert(aclrtMallocPhysical(&allocation, 3072 * MIB, &port, 0) == 0);
+        expect_free(3968);
+        assert(setenv("FAKE_DEVICE", "1", 1) == 0);
+        expect_free(896);
+        assert(aclrtMemRetainAllocationHandle(allocation, &retained) == 0);
+        assert(retained == allocation);
+        assert(aclrtFreePhysical(allocation) == 0);
+        expect_free(896);
+        assert(setenv("FAKE_DEVICE", "0", 1) == 0);
+        assert(aclrtFreePhysical(retained) == 0);
+        assert(setenv("FAKE_DEVICE", "1", 1) == 0);
+        expect_free(3968);
+        assert(setenv("FAKE_DEVICE", "0", 1) == 0);
+    }
+}
+
 int main(int argc, char **argv) {
     assert(argc == 7);
     const char *local = getenv("NPU_LOCAL_SHM_PATH");
+    int allocations = getenv("FAKE_TEST_ALLOCATIONS") != NULL;
     if (local) {
         uint64_t quota = strtoull(getenv("NPU_MEMORY_LIMIT_MB"), NULL, 10) * MIB;
         const char *used_env = getenv("FAKE_USED_MB");
         uint64_t used = used_env ? strtoull(used_env, NULL, 10) * MIB : 1024 * MIB;
         domain(local, 7, quota, used);
-        domain(local, 3, quota, 2048 * MIB);
+        domain(local, 3, quota, allocations ? 0 : 2048 * MIB);
+    }
+    if (allocations) {
+        test_allocations();
+        return 0;
     }
     uint64_t kind = strtoull(argv[1], NULL, 10);
     uint64_t expected_result = strtoull(argv[2], NULL, 10);
@@ -85,8 +175,11 @@ int main(int argc, char **argv) {
     unsigned expected_device_queries = strtoul(argv[5], NULL, 10);
     int null_output = atoi(argv[6]);
     size_t free = 111, total = 222;
-    uint64_t result = rtMemGetInfoEx(kind, null_output == 1 ? NULL : &free,
-                                   null_output == 2 ? NULL : &total);
+    size_t *free_out = null_output == 1 ? NULL : &free;
+    size_t *total_out = null_output == 2 ? NULL : &total;
+    uint64_t result = getenv("FAKE_ACL_QUERY")
+        ? (uint64_t)aclrtGetMemInfo((int)kind, free_out, total_out)
+        : rtMemGetInfoEx(kind, free_out, total_out);
     if (result != expected_result || free != expected_free || total != expected_total ||
         fake_queries() != 1 || fake_last_kind() != kind ||
         fake_device_queries() != expected_device_queries) {

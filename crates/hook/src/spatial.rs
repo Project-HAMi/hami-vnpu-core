@@ -286,6 +286,7 @@ pub(crate) fn runtime_reset(device: i32, force: bool, operation: impl FnOnce() -
         mark_device_use();
     }
     let guard = InternalGuard::enter();
+    let measurement = crate::ownership::pause_device_measurement(device);
     let before = primary_snapshot(device);
     let rc = operation();
     if rc == 0
@@ -294,6 +295,7 @@ pub(crate) fn runtime_reset(device: i32, force: bool, operation: impl FnOnce() -
     {
         crate::ownership::retire_context_snapshot(before);
     }
+    drop(measurement);
     drop(guard);
     if rc == 0 {
         let policy = policy();

@@ -18,20 +18,19 @@ Time-sliced admission rounds have a five-second upper bound and completion-repor
 waits are capped at 500 ms. Losing progress after work starts releases the turn;
 idle, incomplete, untimed or delayed reports do not train execution-time estimates.
 The five-millisecond reporting-delay check measures each worker's entry into
-measurement, before any SDK synchronization. Device-drain time after entry may
-exceed five milliseconds without losing the sample, but must still complete
+measurement, before the collector records the stream tail events. Device work
+after entry may exceed five milliseconds without losing the sample, but must still complete
 within the 500 ms report wait. Missing or stale entry timestamps reject the sample.
 Waiting managers refresh their own liveness without extending another owner's
 heartbeat. Generation checks fence replaced managers and reused slots. Spatial
 managers maintain memory state without joining compute rotation. These deadlines
 do not preempt a kernel already submitted to the device.
 
-A timing sample is published only when every SDK timing call succeeds. A batch
-that admits more than one stream in a context uses an untimed device drain,
-rather than timing only its last stream or serializing application streams.
-Failed timing falls back to that drain as well; if the drain itself fails, the
-process exits with code 78 instead of publishing completion and submitting more
-work. Single-stream batches retain the event-timing path.
+The collector waits for native submissions to return before recording a tail
+event on each participating stream. It polls those events without synchronizing
+the device or holding the launch queue. Single-stream batches can provide a
+device-clock interval or, for a single participant, an elapsed-only sample.
+Incomplete, multi-stream and invalid timing samples do not train the average.
 
 New clients wait for a live, published manager lease with matching memory and
 compute limits. Election and cleanup invalidate local readiness; a retained
@@ -44,7 +43,9 @@ its old snapshot. A rejected stale attempt returns to state/context initializati
 
 An upgrade from the original queue protocol or fenced protocols 2–6 requires a
 coordinated restart. Protocol 7 uses Linux `CLOCK_MONOTONIC` microseconds for
-heartbeats, the global turn watchdog and host-side report timestamps. Processes
+heartbeats, the global turn watchdog and host-side measurement-entry timestamps.
+The report start field also encodes device-clock and elapsed-only samples.
+Processes
 sharing the global registry must use the same Linux time namespace. Processes
 sharing a local file must also use the same PID namespace and the same global
 registry. Global and local sizes are 2848 and 6768 bytes, respectively. The device
@@ -114,13 +115,12 @@ DCMI 查询在全新进程中执行，由独立 subreaper 超时终止并回收�
 空闲、不完整、未计时及延迟报告不更新执行时间估计。等待中的 manager 单独维持心跳，
 代次校验防止被替换的 manager 修改继任者状态。spatial manager 只维护内存状态，
 不参与计算轮转。这些期限不会抢占已提交的设备算子。
-五毫秒延迟判断只计算 worker 进入测量前的等待；进入测量后的设备同步即使超过五毫秒，
+五毫秒延迟判断只计算 worker 进入测量前的等待。进入测量后的设备执行即使超过五毫秒，
 仍可在 500 毫秒报告期限内提交有效样本。缺失或过期的测量入口时间戳会使样本失效。
 
-只有全部 SDK 计时调用成功才发布有效耗时。同一 context 的批次准入多条 stream 时，
-使用不计时的设备排空，避免只测最后一条流或强制改变应用流之间的执行顺序。
-计时失败也回退到该排空路径；排空本身失败时进程以 78 退出，不会继续发布完成报告
-并提交新工作。单 stream 批次仍使用原有事件计时路径。
+采集线程等原生提交返回，再给各参与 stream 记录结束事件并轮询，不同步整个设备或
+阻塞提交队列。单 stream 批次可上报设备时钟区间，单参与者也可只上报耗时。
+不完整、多 stream 或无效的计时样本不更新均值。
 
 新 client 会等待已发布且存活的 manager 租约，并核对显存和计算额度。
 选主及清理会先撤销本地就绪标记，残留的 initialized 不能单独授权复用旧额度。
@@ -130,7 +130,8 @@ DCMI 查询在全新进程中执行，由独立 subreaper 超时终止并回收�
 消耗新批次的令牌；过期尝试会重新检查状态并初始化当前批次的上下文。
 
 旧队列协议及协议 2–6 升级到协议 7 必须协调停机。心跳、全局调度权看门狗和主机侧
-上报时间均使用 Linux `CLOCK_MONOTONIC` 微秒。同一个全局注册表的参与者必须处在同一
+测量入口使用 Linux `CLOCK_MONOTONIC` 微秒。报告起始字段还区分设备时钟和仅耗时样本。
+同一个全局注册表的参与者必须处在同一
 Linux time namespace。共享本地文件的进程还必须处在同一 PID namespace，并使用同一个
 全局注册表。全局和本地结构分别为 2848、6768 字节。设备插件的读取偏移和
 `initialized` 的 0/1 取值保持兼容。本地偏移 40 的普通令牌字

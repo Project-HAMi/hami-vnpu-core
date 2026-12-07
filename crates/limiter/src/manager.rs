@@ -42,8 +42,9 @@ fn observe_snapshot(
 
 use crate::config::{ManagerConfig, SchedPolicy};
 use crate::shmem::{
-    GlobalRegistry, LocalContainerShmem, MAX_MANAGERS, MAX_WORKERS, STATE_IDLE, STATE_MEASURING,
-    STATE_RUNNING, futex, heartbeat_is_fresh, monotonic_time_us,
+    GlobalRegistry, LocalContainerShmem, MAX_MANAGERS, MAX_WORKERS, REPORT_CLOCK_MASK,
+    REPORT_DEVICE_CLOCK, REPORT_ELAPSED_ONLY, STATE_IDLE, STATE_MEASURING, STATE_RUNNING, futex,
+    heartbeat_is_fresh, monotonic_time_us,
 };
 
 const GLOBAL_WATCHDOG_TIMEOUT_US: u64 = 1_000_000;
@@ -711,6 +712,7 @@ impl ContainerManager {
         let mut global_end = 0;
         let mut participants = 0;
         let mut admitted = 0u64;
+        let mut report_clock = None;
 
         for i in 0..MAX_WORKERS {
             let slot = &self.local.reports[i];
@@ -722,6 +724,19 @@ impl ContainerManager {
                     return (0, 0);
                 }
                 if dur > 0 {
+                    let clock = match start & REPORT_CLOCK_MASK {
+                        REPORT_DEVICE_CLOCK => REPORT_DEVICE_CLOCK,
+                        REPORT_ELAPSED_ONLY if start == REPORT_ELAPSED_ONLY => REPORT_ELAPSED_ONLY,
+                        0 => 0,
+                        _ => return (0, 0),
+                    };
+                    if report_clock.is_some_and(|previous| previous != clock)
+                        || clock == REPORT_ELAPSED_ONLY && participants != 0
+                    {
+                        return (0, 0);
+                    }
+                    report_clock = Some(clock);
+                    let start = start & !clock;
                     let Some(end) = start.checked_add(dur) else {
                         return (0, 0);
                     };

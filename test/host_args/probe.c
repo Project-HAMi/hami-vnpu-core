@@ -81,6 +81,7 @@ int main(int argc, char **argv) {
     unsigned char *domains[] = {shm, shm_one};
     pthread_t heartbeat;
     assert(!pthread_create(&heartbeat, NULL, heartbeat_loop, domains));
+
     tokens = (_Atomic uint64_t *)(shm + 40);
     _Atomic uint64_t *tokens_one = (_Atomic uint64_t *)(shm_one + 40);
     // Capture must return even with STATE_IDLE, without initializing a worker.
@@ -89,12 +90,59 @@ int main(int argc, char **argv) {
     atomic_store((_Atomic uint32_t *)(shm + 24), 1); // STATE_RUNNING
     atomic_store((_Atomic uint32_t *)(shm_one + 24), 1);
     capture(0, 0);
+    int (*update_begin)(void *, void *) = dlsym(RTLD_DEFAULT, "rtsStreamBeginTaskUpdate");
+    int (*update_end)(void *) = dlsym(RTLD_DEFAULT, "rtsStreamEndTaskUpdate");
+    void (*update_errors)(int, int) = dlsym(acl, "fake_update_errors");
+    uint64_t (*legacy)(uint64_t, uint64_t, uint32_t, uint64_t, uint64_t, uint64_t, uint64_t) =
+        dlsym(RTLD_DEFAULT, "rtKernelLaunchWithHandleV2");
+    assert(update_begin && update_end && update_errors && legacy);
+    uint64_t before = atomic_load(tokens);
+    mode(1);
+    assert(!update_begin((void *)0x5678, (void *)0xabcd));
+    call();
+    assert(!legacy(0, 0, 0, 0, 0, 0x5678, 0));
+    assert(atomic_load(tokens) == before);
+    update_errors(0, -53);
+    assert(update_end((void *)0x5678) == -53);
+    call();
+    assert(atomic_load(tokens) == before - 1);
+    update_errors(0, 0);
+    assert(!update_end((void *)0x5678));
+    call();
+    assert(atomic_load(tokens) == before - 2);
+    update_errors(-17, 0);
+    assert(update_begin((void *)0x5678, (void *)0xabcd) == -17);
+    call();
+    assert(atomic_load(tokens) == before - 3);
+    update_errors(0, 0);
+    int (*acl_update_begin)(void *, void *) = dlsym(RTLD_DEFAULT, "aclmdlRICaptureTaskUpdateBegin");
+    int (*acl_update_end)(void *) = dlsym(RTLD_DEFAULT, "aclmdlRICaptureTaskUpdateEnd");
+    int (*acl_replay)(void *, void *) = dlsym(RTLD_DEFAULT, "aclmdlRIExecuteAsync");
+    void (*graph_mode)(int, int) = dlsym(acl, "fake_graph_mode");
+    assert(acl_update_begin && acl_update_end && acl_replay && graph_mode);
+    assert((void *)acl_update_begin != dlsym(acl, "aclmdlRICaptureTaskUpdateBegin"));
+    assert((void *)acl_update_end != dlsym(acl, "aclmdlRICaptureTaskUpdateEnd"));
+    assert((void *)acl_replay != dlsym(acl, "aclmdlRIExecuteAsync"));
+    for (int delegation = 0; delegation <= 1; ++delegation) {
+        graph_mode(delegation, 0);
+        before = atomic_load(tokens);
+        assert(!acl_update_begin((void *)0x5678, (void *)0xabcd));
+        call();
+        assert(!legacy(0, 0, 0, 0, 0, 0x5678, 0));
+        assert(atomic_load(tokens) == before);
+        assert(!acl_update_end((void *)0x5678));
+        assert(!acl_replay((void *)0x5432, (void *)0x5678));
+        assert(atomic_load(tokens) == before - 1);
+        graph_mode(delegation, -61);
+        assert(acl_replay((void *)0x5432, (void *)0x5678) == -61);
+        assert(atomic_load(tokens) == before - 2);
+    }
     for (int delegation = 0; delegation <= 2; ++delegation) {
         mode(delegation); uint64_t before = atomic_load(tokens); call(); call();
         assert(atomic_load(tokens) == before - 2);
     }
     capture(1, -19); // A failed status query must not bypass admission.
-    uint64_t before = atomic_load(tokens); call(); assert(atomic_load(tokens) == before - 1);
+    before = atomic_load(tokens); call(); assert(atomic_load(tokens) == before - 1);
     capture(0, 0); mode(0);
     // A graph replay outside HostArgs still consumes its own token.
     uint64_t (*replay)(uint64_t, uint64_t, unsigned) = dlsym(RTLD_DEFAULT, "rtModelExecute");
@@ -135,6 +183,6 @@ int main(int argc, char **argv) {
     call();
     atomic_store(&stop_heartbeats, 1);
     assert(!pthread_join(heartbeat, NULL));
-    printf("PASS %s: ABI, capture, errors, nested delegation, replay, per-card streams, threads, fork, quota wait, SDK lifetime\n", argv[1]);
+    printf("PASS %s: ABI, capture, graph task updates, errors, nested delegation, replay, per-card streams, threads, fork, quota wait, SDK lifetime\n", argv[1]);
     return 0;
 }

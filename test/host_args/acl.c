@@ -12,9 +12,29 @@ extern uint64_t rtAicpuKernelLaunchWithFlag(uint64_t, unsigned, uint64_t, uint64
 extern uint64_t rtKernelLaunchWithFlagV2(uint64_t, unsigned, uint64_t, uint64_t, uint64_t, unsigned, uint64_t);
 extern uint64_t rtKernelLaunchWithHandleV2(uint64_t, uint64_t, unsigned, uint64_t, uint64_t, uint64_t, uint64_t);
 extern uint64_t rtModelExecute(uint64_t, uint64_t, unsigned);
+extern int rtsStreamBeginTaskUpdate(void *, void *);
+extern int rtsStreamEndTaskUpdate(void *);
+extern int fake_begin_task_update(void *, void *);
+extern int fake_end_task_update(void *);
 
 static _Thread_local int mode, depth;
+static _Thread_local int graph_delegation, replay_error;
 void fake_mode(int value) { mode = value; }
+void fake_graph_mode(int delegate, int error) {
+    graph_delegation = delegate;
+    replay_error = error;
+}
+int aclmdlRICaptureTaskUpdateBegin(void *stream, void *group) {
+    return graph_delegation ? rtsStreamBeginTaskUpdate(stream, group) : fake_begin_task_update(stream, group);
+}
+int aclmdlRICaptureTaskUpdateEnd(void *stream) {
+    return graph_delegation ? rtsStreamEndTaskUpdate(stream) : fake_end_task_update(stream);
+}
+int aclmdlRIExecuteAsync(void *model, void *stream) {
+    assert(model == (void *)0x5432 && stream == (void *)0x5678);
+    if (graph_delegation) assert(!rtModelExecute((uintptr_t)model, (uintptr_t)stream, 0));
+    return replay_error;
+}
 int aclrtLaunchKernelWithHostArgs(void *func, uint32_t blocks, void *stream, void *cfg,
                                 void *args, size_t size, void *placeholders, size_t count) {
     assert(func == (void *)0x1234 && blocks == UINT32_C(0xfedcba98));

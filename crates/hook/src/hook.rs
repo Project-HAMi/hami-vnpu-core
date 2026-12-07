@@ -1,5 +1,6 @@
 #![allow(non_snake_case)]
-use limiter::externed_api::RT_ERROR_NONE;
+use std::ffi::c_void;
+
 use limiter::worker::AllocationKind;
 
 #[unsafe(no_mangle)]
@@ -12,18 +13,19 @@ pub extern "C" fn rtAicpuKernelLaunchExWithArgs(
     stm: u64,
     flags: u32,
 ) -> u64 {
-    let _admission = crate::host_args::admit_legacy_launch(stm);
-    passthrough!(
-        "rtAicpuKernelLaunchExWithArgs",
-        (u32, u64, u32, u64, u64, u64, u32),
-        kernelType,
-        opName,
-        blockDim,
-        argsInfo,
-        smDesc,
-        stm,
-        flags
-    )
+    crate::host_args::submit_legacy_launch(stm, || {
+        passthrough!(
+            "rtAicpuKernelLaunchExWithArgs",
+            (u32, u64, u32, u64, u64, u64, u32),
+            kernelType,
+            opName,
+            blockDim,
+            argsInfo,
+            smDesc,
+            stm,
+            flags
+        )
+    })
 }
 
 #[unsafe(no_mangle)]
@@ -35,17 +37,18 @@ pub extern "C" fn rtAicpuKernelLaunchWithFlag(
     stm: u64,
     flags: u32,
 ) -> u64 {
-    let _admission = crate::host_args::admit_legacy_launch(stm);
-    passthrough!(
-        "rtAicpuKernelLaunchWithFlag",
-        (u64, u32, u64, u64, u64, u32),
-        launchNames,
-        blockDim,
-        argsInfo,
-        smDesc,
-        stm,
-        flags
-    )
+    crate::host_args::submit_legacy_launch(stm, || {
+        passthrough!(
+            "rtAicpuKernelLaunchWithFlag",
+            (u64, u32, u64, u64, u64, u32),
+            launchNames,
+            blockDim,
+            argsInfo,
+            smDesc,
+            stm,
+            flags
+        )
+    })
 }
 
 #[unsafe(no_mangle)]
@@ -58,18 +61,19 @@ pub extern "C" fn rtKernelLaunchWithFlagV2(
     flags: u32,
     cfgInfo: u64,
 ) -> u64 {
-    let _admission = crate::host_args::admit_legacy_launch(stm);
-    passthrough!(
-        "rtKernelLaunchWithFlagV2",
-        (u64, u32, u64, u64, u64, u32, u64),
-        stubFunc,
-        blockDim,
-        argsInfo,
-        smDesc,
-        stm,
-        flags,
-        cfgInfo
-    )
+    crate::host_args::submit_legacy_launch(stm, || {
+        passthrough!(
+            "rtKernelLaunchWithFlagV2",
+            (u64, u32, u64, u64, u64, u32, u64),
+            stubFunc,
+            blockDim,
+            argsInfo,
+            smDesc,
+            stm,
+            flags,
+            cfgInfo
+        )
+    })
 }
 
 #[unsafe(no_mangle)]
@@ -82,24 +86,84 @@ pub extern "C" fn rtKernelLaunchWithHandleV2(
     stm: u64,
     cfgInfo: u64,
 ) -> u64 {
-    let _admission = crate::host_args::admit_legacy_launch(stm);
-    passthrough!(
-        "rtKernelLaunchWithHandleV2",
-        (u64, u64, u32, u64, u64, u64, u64),
-        handle,
-        tilingKey,
-        blockDim,
-        argsInfo,
-        smDesc,
-        stm,
-        cfgInfo
-    )
+    crate::host_args::submit_legacy_launch(stm, || {
+        passthrough!(
+            "rtKernelLaunchWithHandleV2",
+            (u64, u64, u32, u64, u64, u64, u64),
+            handle,
+            tilingKey,
+            blockDim,
+            argsInfo,
+            smDesc,
+            stm,
+            cfgInfo
+        )
+    })
 }
 
 #[unsafe(no_mangle)]
 pub extern "C" fn rtModelExecute(mdl: u64, stm: u64, flag: u32) -> u64 {
-    let _admission = crate::host_args::admit_legacy_launch(stm);
-    passthrough!("rtModelExecute", (u64, u64, u32), mdl, stm, flag)
+    crate::host_args::submit_legacy_launch(stm, || {
+        passthrough!("rtModelExecute", (u64, u64, u32), mdl, stm, flag)
+    })
+}
+
+#[unsafe(no_mangle)]
+/// # Safety
+/// The model and stream must satisfy the CANN graph replay contract.
+pub unsafe extern "C" fn aclmdlRIExecuteAsync(model: *mut c_void, stream: *mut c_void) -> i32 {
+    crate::host_args::submit_acl_launch(
+        stream as u64,
+        || true,
+        || passthrough!("aclmdlRIExecuteAsync", (*mut c_void, *mut c_void) -> i32, -1; model, stream),
+    )
+}
+
+#[unsafe(no_mangle)]
+/// # Safety
+/// The stream and task group must satisfy the CANN task update contract.
+pub unsafe extern "C" fn aclmdlRICaptureTaskUpdateBegin(
+    stream: *mut c_void,
+    group: *mut c_void,
+) -> i32 {
+    crate::host_args::submit_graph_update(
+        stream as u64,
+        true,
+        || passthrough!("aclmdlRICaptureTaskUpdateBegin", (*mut c_void, *mut c_void) -> i32, -1; stream, group),
+    )
+}
+
+#[unsafe(no_mangle)]
+/// # Safety
+/// The stream must satisfy the CANN task update contract.
+pub unsafe extern "C" fn aclmdlRICaptureTaskUpdateEnd(stream: *mut c_void) -> i32 {
+    crate::host_args::submit_graph_update(
+        stream as u64,
+        false,
+        || passthrough!("aclmdlRICaptureTaskUpdateEnd", (*mut c_void) -> i32, -1; stream),
+    )
+}
+
+#[unsafe(no_mangle)]
+/// # Safety
+/// The stream and task group must satisfy the CANN task update contract.
+pub unsafe extern "C" fn rtsStreamBeginTaskUpdate(stream: *mut c_void, group: *mut c_void) -> i32 {
+    crate::host_args::submit_graph_update(
+        stream as u64,
+        true,
+        || passthrough!("rtsStreamBeginTaskUpdate", (*mut c_void, *mut c_void) -> i32, -1; stream, group),
+    )
+}
+
+#[unsafe(no_mangle)]
+/// # Safety
+/// The stream must satisfy the CANN task update contract.
+pub unsafe extern "C" fn rtsStreamEndTaskUpdate(stream: *mut c_void) -> i32 {
+    crate::host_args::submit_graph_update(
+        stream as u64,
+        false,
+        || passthrough!("rtsStreamEndTaskUpdate", (*mut c_void) -> i32, -1; stream),
+    )
 }
 
 #[unsafe(no_mangle)]
@@ -141,24 +205,10 @@ pub extern "C" fn rtMemAlloc(devPtr: u64, size: u64, policy: u32, flags: u32, cf
     })
 }
 
+// CANN's legacy physical property begins with the memory side and logical device.
 #[unsafe(no_mangle)]
 pub extern "C" fn rtMallocPhysical(handle: u64, size: u64, prop: u64, flags: u64) -> u64 {
-    let target = || {
-        // rtDrvMemProp_t begins with uint32 side, uint32 devid. Device memory
-        // is side=1. ACL's physical-memory property uses a different layout.
-        if prop == 0 {
-            return None;
-        }
-        let [side, logical] = unsafe { std::ptr::read_unaligned(prop as *const [u32; 2]) };
-        let logical = i32::try_from(logical).ok()?;
-        let mut physical = 0;
-        (side == 1
-            && unsafe {
-                limiter::externed_api::rtGetDevicePhyIdByIndex(logical as u32, &mut physical)
-            } == 0)
-            .then_some(logical)
-    };
-    crate::memory::allocate_physical(handle, size, true, target, || {
+    let native = || {
         passthrough!(
             "rtMallocPhysical",
             (u64, u64, u64, u64),
@@ -167,7 +217,21 @@ pub extern "C" fn rtMallocPhysical(handle: u64, size: u64, prop: u64, flags: u64
             prop,
             flags
         )
-    })
+    };
+    if handle == 0 || size == 0 || prop == 0 {
+        return native();
+    }
+    let [side, device] = unsafe { std::ptr::read_unaligned(prop as *const [u32; 2]) };
+    if side != 1 {
+        return native();
+    }
+    let Some(device) = i32::try_from(device)
+        .ok()
+        .and_then(crate::memory::valid_device)
+    else {
+        return native();
+    };
+    crate::memory::allocate_on_device(handle, size, device, AllocationKind::Physical, true, native)
 }
 
 // CANN's runtime ABI takes the mapped VA first, then the output handle.
@@ -203,45 +267,22 @@ pub extern "C" fn rtsFree(ptr: u64) -> u64 {
 
 #[unsafe(no_mangle)]
 /// # Safety
-/// `free` and `total` must satisfy the CANN API's writable output-pointer contract.
+/// The output pointers must satisfy the CANN API's writable output contract.
 pub unsafe extern "C" fn rtMemGetInfoEx(
     memInfoType: u64,
     free: *mut usize,
     total: *mut usize,
 ) -> u64 {
-    let configured = limiter::config::vnpu_configuration_requested();
-    if configured {
-        limiter::config::validate_requested_limits()
-            .unwrap_or_else(|error| crate::spatial::fatal(&error));
-        let _ = crate::spatial::enabled(); // Preserve the spatial fork guard.
-    }
-    // CANN owns memory-type mapping, pool availability and output validation.
-    // A quota must not turn an unsupported pool or native error into success.
-    let result = passthrough!(
-        "rtMemGetInfoEx",
-        (u64, *mut usize, *mut usize),
-        memInfoType,
-        free,
-        total
-    );
-    if result != RT_ERROR_NONE || !configured {
-        return result;
-    }
-    let mut logical = -1;
-    if unsafe { limiter::externed_api::rtGetDevice(&mut logical) } == 0 && logical >= 0 {
-        // GE queries memory before its compute device object exists. Resolve
-        // only the quota here; device/context selection still applies budgets.
-        let client = crate::npu_limiter_for_device(logical);
-        if client.is_hbm_limited() {
-            let (mut quota_free, mut quota_total) = (0, 0);
-            unsafe {
-                client.get_hbm_info(&mut quota_free, &mut quota_total);
-                *free = (*free).min(quota_free);
-                *total = (*total).min(quota_total);
-            }
-        }
-    }
-    result
+    let native = || {
+        passthrough!(
+            "rtMemGetInfoEx",
+            (u64, *mut usize, *mut usize),
+            memInfoType,
+            free,
+            total
+        )
+    };
+    unsafe { crate::memory::query_hbm(free, total, native) }
 }
 
 // ACL ABI from CANN 9.1 acl_rt.h; resource enums and aclError are C ints.
