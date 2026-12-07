@@ -8,6 +8,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include <sys/mman.h>
+#include <time.h>
 #include <unistd.h>
 
 #define MIB (UINT64_C(1024) * 1024)
@@ -49,13 +50,17 @@ static void domain(const char *base, int physical, uint64_t quota, uint64_t used
     atomic_store((_Atomic int32_t *)(shm + 1080), getpid());
     atomic_store((_Atomic uint64_t *)(shm + 1088), used);
     atomic_store((_Atomic uint32_t *)(shm + 1152), 1);
-    /* Keep the synthetic manager lease alive even on a slow CI machine. */
+    /* Publish a synthetic lease for the immediate query. */
     atomic_store((_Atomic int32_t *)(shm + 6200), getppid());
     atomic_store((_Atomic uint32_t *)(shm + 6204), 1);
-    atomic_store((_Atomic uint64_t *)(shm + 6208), UINT64_MAX);
+    struct timespec now;
+    assert(!clock_gettime(CLOCK_MONOTONIC, &now));
+    atomic_store((_Atomic uint64_t *)(shm + 6208),
+                 (uint64_t)now.tv_sec * 1000000 + now.tv_nsec / 1000);
     const char *policy = getenv("NPU_SCHED_POLICY");
-    atomic_store((_Atomic int32_t *)(shm + 6216),
-                 policy && !strcmp(policy, "spatial") ? -1 : 0);
+    int spatial = policy && !strcmp(policy, "spatial");
+    atomic_store((_Atomic int32_t *)(shm + 6216), spatial ? -1 : 0);
+    atomic_store((_Atomic uint32_t *)(shm + 28), spatial ? 4 : 1);
     atomic_store((_Atomic uint32_t *)(shm + 6220), 1);
     assert(!munmap(shm, 6768));
 }

@@ -9,15 +9,18 @@
 
 use std::sync::atomic::Ordering;
 use std::thread;
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::time::Duration;
 
 use log::{info, warn};
 
 use crate::config::ManagerConfig;
-use crate::manager::{ContainerManager, REGISTRY_PROTOCOL};
+use crate::manager::ContainerManager;
 use crate::registry_lock::RegistryLock;
 use crate::shmem::setup;
-use crate::shmem::{GlobalRegistry, LocalContainerShmem, MAX_MANAGERS, STATE_IDLE, futex};
+use crate::shmem::{
+    GlobalRegistry, LocalContainerShmem, MAX_MANAGERS, REGISTRY_PROTOCOL, STATE_IDLE, futex,
+    heartbeat_is_fresh, monotonic_time_us,
+};
 use crate::worker::proc_alive;
 use std::sync::Arc;
 
@@ -76,7 +79,6 @@ fn run_configured(physical_device_id: Option<u32>) {
     }
 
     crate::config::require_distinct_shmem_paths(&cfg.global_shm_path, &cfg.local_shm_path);
-    let local = setup::create_shmem::<LocalContainerShmem>(&cfg.local_shm_path);
     let global = setup::open_global_registry(&cfg.global_shm_path);
     let registry = match RegistryLock::open(&cfg.global_shm_path) {
         Ok(lock) => Arc::new(lock),
@@ -114,6 +116,24 @@ fn run_configured(physical_device_id: Option<u32>) {
                 .store(REGISTRY_PROTOCOL, Ordering::Release);
         }
     }
+    let local = match setup::open_or_create_local(&cfg.local_shm_path) {
+        Ok(local) => local,
+        Err(error) => {
+            eprintln!("[Supervisor] cannot open local shared memory: {error}");
+            unsafe { libc::_exit(78) }
+        }
+    };
+    {
+        let Ok(_guard) = registry.lock() else {
+            return;
+        };
+        if !bind_local_configuration(local, &cfg) {
+            eprintln!(
+                "[Supervisor] incompatible local state or resource configuration; stop all users and use a fresh local file"
+            );
+            unsafe { libc::_exit(78) }
+        }
+    }
     loop {
         if std::process::id() as i32 != my_pid {
             return;
@@ -127,11 +147,13 @@ fn run_configured(physical_device_id: Option<u32>) {
                 reclaim_stale_global_slot(global, local, old_pid, predecessor_generation);
                 // Former queue_tail is now a registry-wide lease sequence. Zero
                 // remains reserved for uninitialized/legacy registrations.
-                let generation = global
-                    .queue_tail
-                    .load(Ordering::Relaxed)
-                    .wrapping_add(1)
-                    .max(1);
+                let Some(generation) = global.queue_tail.load(Ordering::Relaxed).checked_add(1)
+                else {
+                    eprintln!(
+                        "[Supervisor] manager lease sequence exhausted; stop all users and recreate shared state"
+                    );
+                    unsafe { libc::_exit(78) }
+                };
                 global.queue_tail.store(generation, Ordering::Relaxed);
                 local
                     .manager_generation
@@ -167,6 +189,30 @@ fn run_configured(physical_device_id: Option<u32>) {
     }
 }
 
+/// Bind the file before election. The policy marker survives readiness
+/// invalidation and is written last so an interrupted first bind can retry.
+fn bind_local_configuration(local: &LocalContainerShmem, config: &ManagerConfig) -> bool {
+    let policy = config.sched_policy.shared_id();
+    let memory_bytes = config.memory_limit_mb * 1024 * 1024;
+    let compute_limit = u64::from(config.compute_limit);
+    let existing_policy = local.policy_id.load(Ordering::Acquire);
+    if existing_policy != 0 {
+        return existing_policy == policy
+            && local.memory_limit.load(Ordering::Relaxed) == memory_bytes
+            && local.compute_limit.load(Ordering::Relaxed) == compute_limit;
+    }
+    if local.initialized.load(Ordering::Relaxed) != 0
+        || local.manager_generation.load(Ordering::Relaxed) != 0
+        || local.manager_pid.load(Ordering::Relaxed) != 0
+    {
+        return false;
+    }
+    local.memory_limit.store(memory_bytes, Ordering::Relaxed);
+    local.compute_limit.store(compute_limit, Ordering::Relaxed);
+    local.policy_id.store(policy, Ordering::Release);
+    true
+}
+
 /// Caller must hold the registry transaction throughout election and publication.
 /// Attempt to claim the pod's single manager role. Returns `Some(predecessor_pid)` iff we
 /// now own it — `0` for a fast-path win (no dead predecessor), or the dead manager's pid we
@@ -189,7 +235,7 @@ fn try_become_manager(local: &LocalContainerShmem, my_pid: i32) -> Option<i32> {
     {
         local
             .manager_heartbeat
-            .store(get_time_us(), Ordering::Release);
+            .store(monotonic_time_us(), Ordering::Release);
         if owner != 0 && owner != my_pid {
             warn!(
                 "[Supervisor PID:{}] took over from dead/stale manager {}",
@@ -209,8 +255,8 @@ fn manager_alive(local: &LocalContainerShmem, owner_pid: i32) -> bool {
         return false;
     }
     let hb = local.manager_heartbeat.load(Ordering::Acquire);
-    let now = get_time_us();
-    now <= hb || now - hb <= TAKEOVER_TIMEOUT_US
+    let now = monotonic_time_us();
+    heartbeat_is_fresh(now, hb, TAKEOVER_TIMEOUT_US)
 }
 
 /// On takeover, clear the dead predecessor's global registry slot so other pods don't
@@ -254,13 +300,6 @@ fn block_all_signals() {
     }
 }
 
-fn get_time_us() -> u64 {
-    SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .unwrap()
-        .as_micros() as u64
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -269,13 +308,52 @@ mod tests {
     fn election_invalidates_ready_state_before_new_configuration() {
         let local: LocalContainerShmem = unsafe { std::mem::zeroed() };
         let pid = std::process::id() as i32;
-        local.initialized.store(1, Ordering::Release);
+        local
+            .initialized
+            .store(REGISTRY_PROTOCOL, Ordering::Release);
         assert_eq!(try_become_manager(&local, pid), Some(0));
         assert_eq!(local.initialized.load(Ordering::Acquire), 0);
         assert_eq!(local.manager_pid.load(Ordering::Acquire), pid);
         // Re-election of this process must also wait for republication.
-        local.initialized.store(1, Ordering::Release);
+        local
+            .initialized
+            .store(REGISTRY_PROTOCOL, Ordering::Release);
         assert_eq!(try_become_manager(&local, pid), Some(0));
         assert_eq!(local.initialized.load(Ordering::Acquire), 0);
+    }
+    #[test]
+    fn takeover_keeps_the_local_policy_and_quota_binding() {
+        use crate::config::SchedPolicy;
+        let local: LocalContainerShmem = unsafe { std::mem::zeroed() };
+        let mut config = ManagerConfig {
+            global_shm_path: String::new(),
+            local_shm_path: String::new(),
+            physical_device_id: Some(0),
+            compute_limit: 25,
+            memory_limit_mb: 42,
+            sched_policy: SchedPolicy::Fixed,
+            overdraft: crate::config::OverdraftConfig {
+                limit: 10,
+                timeout_us: 5000,
+                poll_interval_us: 1000,
+            },
+        };
+        assert!(bind_local_configuration(&local, &config));
+        let pid = std::process::id() as i32;
+        local
+            .initialized
+            .store(REGISTRY_PROTOCOL, Ordering::Release);
+        assert_eq!(try_become_manager(&local, pid), Some(0));
+        assert!(bind_local_configuration(&local, &config));
+        config.sched_policy = SchedPolicy::Dynamic;
+        assert!(!bind_local_configuration(&local, &config));
+        config.sched_policy = SchedPolicy::Fixed;
+        config.memory_limit_mb = 0;
+        assert!(!bind_local_configuration(&local, &config));
+        assert_eq!(local.memory_limit.load(Ordering::Relaxed), 42 * 1024 * 1024);
+
+        let legacy: LocalContainerShmem = unsafe { std::mem::zeroed() };
+        legacy.manager_generation.store(42, Ordering::Relaxed);
+        assert!(!bind_local_configuration(&legacy, &config));
     }
 }

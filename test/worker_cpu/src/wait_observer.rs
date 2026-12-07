@@ -81,10 +81,11 @@ pub mod futex {
         wait();
         WAIT_ERRNO.store(std::io::Error::last_os_error().raw_os_error().unwrap_or(0), Ordering::Release);
     }
-    pub fn wait(atom: &std::sync::atomic::AtomicU32, expected: u32) {
-        observe_wait(|| crate::raw_futex::wait(atom, expected));
-    }
     pub fn wait_timeout(atom: &std::sync::atomic::AtomicU32, expected: u32, timeout_us: u64) {
-        observe_wait(|| crate::raw_futex::wait_timeout(atom, expected, timeout_us));
+        if expected == STATE_RUNNING {
+            crate::raw_futex::wait_timeout(atom, expected, timeout_us);
+        } else {
+            observe_wait(|| crate::raw_futex::wait_timeout(atom, expected, timeout_us));
+        }
     }
 }

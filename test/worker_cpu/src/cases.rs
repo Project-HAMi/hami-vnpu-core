@@ -6,6 +6,7 @@ use crate::{Call, calls, clear_calls};
 fn client(tokens: u64, active: bool) -> SchedulerClient {
     let shmem = Box::leak(Box::new(unsafe { std::mem::zeroed::<LocalContainerShmem>() }));
     shmem.state.store(STATE_RUNNING, Ordering::Release);
+    shmem.manager_heartbeat.store(monotonic_time_us(), Ordering::Relaxed);
     shmem.initialized.store(1, Ordering::Release);
     shmem.manager_generation.store(1, Ordering::Release);
     shmem.batch_id.store(42, Ordering::Release);
@@ -16,6 +17,7 @@ fn client(tokens: u64, active: bool) -> SchedulerClient {
     shmem.reports[0].occupied.store(1, Ordering::Release);
     shmem.reports[0].pid.store(std::process::id() as i32, Ordering::Release);
     SchedulerClient { inner: Arc::new(SchedulerClientInner {
+        owner_pid: std::process::id(),
         shmem, my_proc_idx: 0, physical_id: 0,
         contexts: Mutex::new(HashMap::from([(DEFAULT_CONTEXT, Arc::new(ContextTiming {
             my_slot_idx: 0,
@@ -747,6 +749,7 @@ fn ready_manager_fixture() -> (&'static LocalContainerShmem, ManagerConfig, u64)
     shared.manager_global_idx.store(0, Ordering::Relaxed);
     shared.memory_limit.store(1024 * 1024, Ordering::Relaxed);
     shared.compute_limit.store(50, Ordering::Relaxed);
+    shared.policy_id.store(SchedPolicy::Dynamic.shared_id(), Ordering::Relaxed);
     shared.initialized.store(1, Ordering::Release);
     (shared, config, now)
 }
@@ -754,40 +757,46 @@ fn ready_manager_fixture() -> (&'static LocalContainerShmem, ManagerConfig, u64)
 #[test]
 fn initialized_file_needs_a_live_published_manager_with_matching_limits() {
     let (shared, config, now) = ready_manager_fixture();
-    assert!(SchedulerClient::shared_manager_ready(shared, &config, now));
+    assert!(SchedulerClient::shared_manager_ready(shared, &config, || now));
     shared.manager_pid.store(0, Ordering::Release);
-    assert!(!SchedulerClient::shared_manager_ready(shared, &config, now));
+    assert!(!SchedulerClient::shared_manager_ready(shared, &config, || now));
     shared.manager_pid.store(std::process::id() as i32, Ordering::Release);
     shared.manager_generation.store(0, Ordering::Release);
-    assert!(!SchedulerClient::shared_manager_ready(shared, &config, now));
+    assert!(!SchedulerClient::shared_manager_ready(shared, &config, || now));
     shared.manager_generation.store(1, Ordering::Release);
+    assert!(!SchedulerClient::shared_manager_ready(shared, &config, || now - 1));
+    let mut fixed = config.clone();
+    fixed.sched_policy = SchedPolicy::Fixed;
+    assert!(!SchedulerClient::shared_manager_ready(shared, &fixed, || now));
     assert!(!SchedulerClient::shared_manager_ready(shared, &config,
-        now + crate::config::MANAGER_HEARTBEAT_TIMEOUT_US + 1));
+        || now + crate::config::MANAGER_HEARTBEAT_TIMEOUT_US + 1));
     shared.memory_limit.store(8 * 1024 * 1024, Ordering::Release);
-    assert!(!SchedulerClient::shared_manager_ready(shared, &config, now));
+    assert!(!SchedulerClient::shared_manager_ready(shared, &config, || now));
     shared.memory_limit.store(1024 * 1024, Ordering::Release);
     shared.compute_limit.store(100, Ordering::Release);
-    assert!(!SchedulerClient::shared_manager_ready(shared, &config, now));
+    assert!(!SchedulerClient::shared_manager_ready(shared, &config, || now));
     shared.compute_limit.store(50, Ordering::Release);
     shared.initialized.store(0, Ordering::Release);
-    assert!(!SchedulerClient::shared_manager_ready(shared, &config, now));
+    assert!(!SchedulerClient::shared_manager_ready(shared, &config, || now));
     shared.initialized.store(1, Ordering::Release);
-    assert!(SchedulerClient::shared_manager_ready(shared, &config, now));
+    assert!(SchedulerClient::shared_manager_ready(shared, &config, || now));
 }
 
 #[test]
 fn manager_readiness_distinguishes_compute_and_memory_only_domains() {
     let (shared, mut config, now) = ready_manager_fixture();
     shared.manager_global_idx.store(-1, Ordering::Release);
-    assert!(!SchedulerClient::shared_manager_ready(shared, &config, now));
+    assert!(!SchedulerClient::shared_manager_ready(shared, &config, || now));
     config.sched_policy = SchedPolicy::Spatial;
-    assert!(SchedulerClient::shared_manager_ready(shared, &config, now));
+    shared.policy_id.store(SchedPolicy::Spatial.shared_id(), Ordering::Relaxed);
+    assert!(SchedulerClient::shared_manager_ready(shared, &config, || now));
     shared.manager_global_idx.store(0, Ordering::Release);
-    assert!(!SchedulerClient::shared_manager_ready(shared, &config, now));
+    assert!(!SchedulerClient::shared_manager_ready(shared, &config, || now));
     config.sched_policy = SchedPolicy::Overdraft;
-    assert!(!SchedulerClient::shared_manager_ready(shared, &config, now));
+    shared.policy_id.store(SchedPolicy::Overdraft.shared_id(), Ordering::Relaxed);
+    assert!(!SchedulerClient::shared_manager_ready(shared, &config, || now));
     shared.overdraft_limit.store(config.overdraft.limit, Ordering::Release);
-    assert!(SchedulerClient::shared_manager_ready(shared, &config, now));
+    assert!(SchedulerClient::shared_manager_ready(shared, &config, || now));
 }
 
 #[test]
@@ -796,7 +805,7 @@ fn startup_waits_for_republication_instead_of_using_a_stale_quota() {
     let local = base.with_extension("local");
     let global = base.with_extension("global");
     let path = format!("{}.device-0", local.display());
-    let shared = shmem::setup::create_shmem::<LocalContainerShmem>(&path);
+    let shared = shmem::setup::open_or_create_local(&path).unwrap();
     shared.memory_limit.store(8 * 1024 * 1024, Ordering::Relaxed);
     shared.initialized.store(1, Ordering::Release);
     unsafe {
@@ -815,14 +824,175 @@ fn startup_waits_for_republication_instead_of_using_a_stale_quota() {
     shared.initialized.swap(0, Ordering::AcqRel);
     shared.memory_limit.store(1024 * 1024, Ordering::Relaxed);
     shared.compute_limit.store(50, Ordering::Relaxed);
+    shared.policy_id.store(SchedPolicy::Dynamic.shared_id(), Ordering::Relaxed);
     shared.manager_pid.store(std::process::id() as i32, Ordering::Relaxed);
     shared.manager_generation.store(1, Ordering::Relaxed);
     shared.manager_global_idx.store(0, Ordering::Relaxed);
-    shared.manager_heartbeat.store(get_time_us(), Ordering::Relaxed);
+    shared.manager_heartbeat.store(monotonic_time_us(), Ordering::Relaxed);
     shared.initialized.store(1, Ordering::Release);
     assert_eq!(rx.recv_timeout(Duration::from_secs(2)).unwrap(), (1024 * 1024, RT_ERROR_MEMORY_ALLOCATION));
     thread.join().unwrap();
     std::fs::remove_file(path).unwrap();
+}
+
+#[test]
+fn dead_worker_claim_before_report_publication_is_reusable() {
+    let c = client(1, false);
+    let shared = c.inner.shmem;
+    let slot = &shared.reports[0];
+    slot.pid.store(i32::MAX, Ordering::Release);
+    slot.occupied.store(0, Ordering::Release);
+    assert_eq!(SchedulerClient::register_worker_slot(shared, std::process::id() as i32), 0);
+    assert_eq!(slot.pid.load(Ordering::Acquire), std::process::id() as i32);
+    assert_eq!(slot.occupied.load(Ordering::Acquire), 1);
+}
+
+#[test]
+fn stale_free_slot_observation_cannot_erase_a_preserved_report() {
+    use crate::token_observer as observed;
+    let c = client(1, false);
+    let shared = c.inner.shmem;
+    let slot = &shared.reports[0];
+    let pid = std::process::id() as i32;
+    slot.occupied.store(0, Ordering::Relaxed);
+    slot.pid.store(0, Ordering::Release);
+    observed::BARRIERS.set((Barrier::new(2), Barrier::new(2))).unwrap();
+    observed::PAUSE.store(true, Ordering::Release);
+    let delayed = thread::spawn(move || SchedulerClient::register_worker_slot(shared, pid));
+    let (reached, resume) = observed::BARRIERS.get().unwrap();
+    reached.wait();
+
+    assert_eq!(SchedulerClient::register_worker_slot(shared, pid), 0);
+    shared.state.store(STATE_MEASURING, Ordering::Release);
+    slot.duration_us.store(2500, Ordering::Relaxed);
+    shared.admitted_tokens[0].store(1, Ordering::Relaxed);
+    slot.batch_id.store(42, Ordering::Release);
+    c.retire_context(DEFAULT_CONTEXT);
+    assert_eq!(slot.pid.load(Ordering::Acquire), 0);
+    assert_eq!(slot.occupied.load(Ordering::Acquire), 2);
+    resume.wait();
+    assert_eq!(delayed.join().unwrap(), 1);
+
+    assert_eq!(slot.pid.load(Ordering::Acquire), 0);
+    assert_eq!(slot.occupied.load(Ordering::Acquire), 2);
+    assert_eq!(slot.batch_id.load(Ordering::Acquire), 42);
+    assert_eq!(slot.duration_us.load(Ordering::Acquire), 2500);
+    assert_eq!(shared.admitted_tokens[0].load(Ordering::Acquire), 1);
+}
+
+#[test]
+fn fork_return_cannot_refund_the_parents_shared_ledger() {
+    let mut client = client(0, false);
+    let path = std::env::temp_dir().join(format!("vnpu-fork-completion-{}", std::process::id()));
+    let shared = shmem::setup::open_or_create_local(path.to_str().unwrap()).unwrap();
+    std::fs::remove_file(path).unwrap();
+    Arc::get_mut(&mut client.inner).unwrap().shmem = shared;
+    shared.memory_limit.store(100, Ordering::Relaxed);
+    assert_eq!(client.check_memory_quota(30), RT_ERROR_NONE);
+    client.post_alloc_hbm(42, 30, RT_ERROR_NONE);
+    let ticket = client.claim_hbm_free(42, AllocationKind::Virtual).unwrap();
+    assert_eq!(client.check_memory_quota(20), RT_ERROR_NONE);
+    let child = unsafe { libc::fork() };
+    assert!(child >= 0);
+    if child == 0 {
+        ticket.finish(RT_ERROR_NONE);
+        client.post_alloc_hbm(0, 20, RT_ERROR_MEMORY_ALLOCATION);
+        unsafe { libc::_exit(0) }
+    }
+    let mut status = 0;
+    assert_eq!(unsafe { libc::waitpid(child, &mut status, 0) }, child);
+    assert_eq!(status, 0);
+    assert_eq!(shared.procs[0].hbm_used[0].load(Ordering::Acquire), 50);
+    ticket.finish(RT_ERROR_NONE);
+    client.post_alloc_hbm(0, 20, RT_ERROR_MEMORY_ALLOCATION);
+    assert_eq!(shared.procs[0].hbm_used[0].load(Ordering::Acquire), 0);
+}
+
+#[test]
+fn admission_without_a_replacement_manager_exits_instead_of_hanging() {
+    const CHILD: &str = "HAMI_TEST_NO_MANAGER_CHILD";
+    if std::env::var_os(CHILD).is_some() {
+        let c = client(0, false);
+        c.inner.shmem.state.store(STATE_IDLE, Ordering::Release);
+        c.inner.shmem.initialized.store(0, Ordering::Release);
+        submit(&c, 6);
+        panic!("unmanaged device admitted a launch");
+    }
+    let output = std::process::Command::new(std::env::current_exe().unwrap())
+        .args(["--exact", "worker::audit::admission_without_a_replacement_manager_exits_instead_of_hanging", "--nocapture"])
+        .env(CHILD, "1")
+        .output().unwrap();
+    assert_eq!(output.status.code(), Some(78));
+    assert!(String::from_utf8_lossy(&output.stderr).contains("did not recover during compute admission"));
+}
+
+#[test]
+fn stale_manager_cannot_authorize_normal_or_overdraft_launches() {
+    let c = client(3, true);
+    let shared = c.inner.shmem;
+    shared.manager_heartbeat.store(0, Ordering::Release);
+    assert!(!c.try_consume_one_token(42));
+    assert_eq!(remaining(&c), 3, "an already expired lease must not spend a ticket");
+    shared.state.store(STATE_IDLE, Ordering::Release);
+    shared.overdraft_limit.store(10, Ordering::Release);
+    let round = shared.overdraft_pool.begin_round().unwrap();
+    assert!(shared.overdraft_pool.open_idle(round));
+    let snapshot = shared.overdraft_pool.snapshot();
+    assert!(!c.try_idle_overdraft(true));
+    assert_eq!(snapshot, shared.overdraft_pool.snapshot());
+    shared.manager_heartbeat.store(monotonic_time_us(), Ordering::Release);
+    assert!(c.try_idle_overdraft(true));
+}
+
+#[test]
+fn expired_lease_between_precheck_and_overdraft_debit_denies_launch() {
+    use crate::token_observer as observed;
+    let c = client(0, false);
+    let shared = c.inner.shmem;
+    shared.state.store(STATE_IDLE, Ordering::Release);
+    shared.overdraft_limit.store(10, Ordering::Release);
+    let round = shared.overdraft_pool.begin_round().unwrap();
+    assert!(shared.overdraft_pool.open_idle(round));
+    let snapshot = shared.overdraft_pool.snapshot();
+
+    observed::BARRIERS.set((Barrier::new(2), Barrier::new(2))).unwrap();
+    observed::PAUSE.store(true, Ordering::Release);
+    let delayed = {
+        let c = c.clone();
+        thread::spawn(move || c.try_idle_overdraft(true))
+    };
+    let (reached, resume) = observed::BARRIERS.get().unwrap();
+    reached.wait();
+    shared.manager_heartbeat.store(0, Ordering::Release);
+    resume.wait();
+
+    assert!(!delayed.join().unwrap(), "an expired lease authorized an overdraft launch");
+    assert_ne!(snapshot, shared.overdraft_pool.snapshot(), "the rejected debit must not be refunded");
+    shared.manager_heartbeat.store(monotonic_time_us(), Ordering::Release);
+    assert!(c.try_idle_overdraft(false));
+}
+
+#[test]
+fn measurement_waits_until_admitted_native_submission_returns() {
+    let c = client(1, false);
+    let shared = c.inner.shmem;
+    // Drive the same collector pass explicitly instead of relying on thread scheduling.
+    let _collector = c.pause_measurement();
+    let native_call = c.wait_for_token(6);
+    let timing = timing(&c);
+    clear_calls();
+    close_batch(&c);
+    let _ = c.poll_context(DEFAULT_CONTEXT, &timing);
+    assert_eq!(shared.measurement_started_us[0].load(Ordering::Acquire), 0);
+    assert_eq!(shared.reports[0].batch_id.load(Ordering::Acquire), 0);
+    assert!(calls().is_empty(), "measurement overtook an admitted launch");
+
+    native_call.complete(true);
+    wait_until(|| {
+        let _ = c.poll_context(DEFAULT_CONTEXT, &timing);
+        shared.reports[0].batch_id.load(Ordering::Acquire) == 42
+    });
+    assert!(calls().iter().any(|call| matches!(call, Call::Record(_, 6))));
 }
 
 #[test]

@@ -1,5 +1,9 @@
 use std::ffi::CString;
+use std::fs::{File, OpenOptions};
+use std::io;
 use std::mem;
+use std::os::fd::AsRawFd;
+use std::os::unix::fs::OpenOptionsExt;
 use std::path::Path;
 use std::ptr;
 
@@ -10,97 +14,82 @@ use libc::{
 
 use std::sync::atomic::{AtomicU64, Ordering};
 
-use crate::shmem::{GlobalRegistry, MAX_MANAGERS};
+use crate::shmem::{GlobalRegistry, LocalContainerShmem, MAX_MANAGERS};
 
-static GLOBAL_REGISTRY_TEMP_SEQUENCE: AtomicU64 = AtomicU64::new(0);
+static TEMP_SEQUENCE: AtomicU64 = AtomicU64::new(0);
 
-/// Create a file-backed shared memory region.
-/// `path` is a full filesystem path; parent directories are created if missing.
-pub fn create_shmem<T>(path: &str) -> &'static T {
-    // Ensure parent directory exists
-    if let Some(parent) = Path::new(path).parent() {
-        std::fs::create_dir_all(parent).ok();
+/// Publish the local file only after sizing it. A crashed creator can leave a
+/// temporary sibling, but no process can see a half-created final mapping.
+pub fn open_or_create_local(path: &str) -> io::Result<&'static LocalContainerShmem> {
+    match open_local(path) {
+        Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+        result => return result,
     }
-
-    unsafe {
-        let c_path = CString::new(path).unwrap();
-        let fd = open(c_path.as_ptr(), O_CREAT | O_RDWR, 0o666 as c_uint);
-        if fd < 0 {
-            panic!(
-                "Manager failed to create shmem file {}: {}",
-                path,
-                std::io::Error::last_os_error()
-            );
+    if let Some(parent) = Path::new(path)
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+    {
+        std::fs::create_dir_all(parent)?;
+    }
+    let (temp, file) = loop {
+        let sequence = TEMP_SEQUENCE.fetch_add(1, Ordering::Relaxed);
+        let temp = format!("{path}.tmp.{}.{sequence}", std::process::id());
+        match OpenOptions::new()
+            .read(true)
+            .write(true)
+            .create_new(true)
+            .mode(0o666)
+            .open(&temp)
+        {
+            Ok(file) => break (temp, file),
+            Err(error) if error.kind() == io::ErrorKind::AlreadyExists => continue,
+            Err(error) => return Err(error),
         }
+    };
+    let result = file
+        .set_len(mem::size_of::<LocalContainerShmem>() as u64)
+        .and_then(|()| std::fs::hard_link(&temp, path));
+    let _ = std::fs::remove_file(temp);
+    match result {
+        Ok(()) => map_local(&file, path),
+        Err(error) if error.kind() == io::ErrorKind::AlreadyExists => open_local(path),
+        Err(error) => Err(error),
+    }
+}
 
-        let size = mem::size_of::<T>();
-        if ftruncate(fd, size as off_t) < 0 {
-            panic!(
-                "Failed to ftruncate {}: {}",
-                path,
-                std::io::Error::last_os_error()
-            );
-        }
+pub fn open_local(path: &str) -> io::Result<&'static LocalContainerShmem> {
+    let file = OpenOptions::new().read(true).write(true).open(path)?;
+    map_local(&file, path)
+}
 
-        let ptr = mmap(
+fn map_local(file: &File, path: &str) -> io::Result<&'static LocalContainerShmem> {
+    let size = mem::size_of::<LocalContainerShmem>();
+    let metadata = file.metadata()?;
+    if !metadata.is_file() || metadata.len() != size as u64 {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            format!(
+                "incompatible local shared memory {path}: expected a regular file of {size} bytes, found {} bytes",
+                metadata.len()
+            ),
+        ));
+    }
+    let ptr = unsafe {
+        mmap(
             ptr::null_mut(),
             size,
             PROT_READ | PROT_WRITE,
             MAP_SHARED,
-            fd,
+            file.as_raw_fd(),
             0,
-        );
-        if ptr == MAP_FAILED {
-            panic!(
-                "Failed to mmap {}: {}",
-                path,
-                std::io::Error::last_os_error()
-            );
-        }
-
-        close(fd);
-        &*(ptr as *const T)
+        )
+    };
+    if ptr == MAP_FAILED {
+        return Err(io::Error::last_os_error());
     }
-}
-
-/// Open an existing file-backed shared memory (panics on failure).
-pub fn open_shmem<T>(path: &str) -> &'static T {
-    try_open_shmem(path).expect("Worker failed to open NPU Manager shmem! Is the Daemon running?")
-}
-
-/// Non-panicking version: returns None if the shmem file is not available
-/// or not yet fully sized.
-pub fn try_open_shmem<T>(path: &str) -> Option<&'static T> {
-    unsafe {
-        let c_path = CString::new(path).unwrap();
-        let fd = open(c_path.as_ptr(), O_RDWR);
-        if fd < 0 {
-            return None;
-        }
-
-        // The manager creates the file with open(O_CREAT) then ftruncate()s it; a
-        // worker may open it in between. Guard against mapping a too-small file,
-        // which would mmap fine but SIGBUS on later access.
-        let mut st: libc::stat = mem::zeroed();
-        if fstat(fd, &mut st) < 0 || (st.st_size as usize) < mem::size_of::<T>() {
-            close(fd);
-            return None;
-        }
-
-        let ptr = mmap(
-            ptr::null_mut(),
-            mem::size_of::<T>(),
-            PROT_READ | PROT_WRITE,
-            MAP_SHARED,
-            fd,
-            0,
-        );
-        close(fd);
-        if ptr == MAP_FAILED {
-            return None;
-        }
-        Some(&*(ptr as *const T))
-    }
+    // The mapped type contains only atomics. The mapping remains valid for the
+    // process lifetime, provided no external user truncates the backing file.
+    Ok(unsafe { &*ptr.cast::<LocalContainerShmem>() })
 }
 
 /// Open or atomically create the host-wide registry and map its complete layout.
@@ -138,7 +127,7 @@ pub fn open_global_registry(path: &str) -> &'static GlobalRegistry {
         // Never publish the final pathname until the file has its complete size and
         // initialized header. If this process crashes, only the temporary pathname is
         // left behind and a later creator can safely retry.
-        let sequence = GLOBAL_REGISTRY_TEMP_SEQUENCE.fetch_add(1, Ordering::Relaxed);
+        let sequence = TEMP_SEQUENCE.fetch_add(1, Ordering::Relaxed);
         let temp_path = format!("{}.tmp.{}.{}", path, std::process::id(), sequence,);
         let c_temp_path = CString::new(temp_path.as_str()).unwrap();
         let temp_fd = unsafe {

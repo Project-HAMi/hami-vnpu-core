@@ -18,20 +18,19 @@ Time-sliced admission rounds have a five-second upper bound and completion-repor
 waits are capped at 500 ms. Losing progress after work starts releases the turn;
 idle, incomplete, untimed or delayed reports do not train execution-time estimates.
 The five-millisecond reporting-delay check measures each worker's entry into
-measurement, before any SDK synchronization. Device-drain time after entry may
-exceed five milliseconds without losing the sample, but must still complete
+measurement, before the collector records the stream tail events. Device work
+after entry may exceed five milliseconds without losing the sample, but must still complete
 within the 500 ms report wait. Missing or stale entry timestamps reject the sample.
 Waiting managers refresh their own liveness without extending another owner's
 heartbeat. Generation checks fence replaced managers and reused slots. Spatial
 managers maintain memory state without joining compute rotation. These deadlines
 do not preempt a kernel already submitted to the device.
 
-A timing sample is published only when every SDK timing call succeeds. A batch
-that admits more than one stream in a context uses an untimed device drain,
-rather than timing only its last stream or serializing application streams.
-Failed timing falls back to that drain as well; if the drain itself fails, the
-process exits with code 78 instead of publishing completion and submitting more
-work. Single-stream batches retain the event-timing path.
+The collector waits for native submissions to return before recording a tail
+event on each participating stream. It polls those events without synchronizing
+the device or holding the launch queue. Single-stream batches can provide a
+device-clock interval or, for a single participant, an elapsed-only sample.
+Incomplete, multi-stream and invalid timing samples do not train the average.
 
 New clients wait for a live, published manager lease with matching memory and
 compute limits. Election and cleanup invalidate local readiness; a retained
@@ -42,9 +41,15 @@ Normal tickets atomically bind a batch ID to the remaining balance. A worker
 paused across a round change cannot spend a replacement batch's tickets using
 its old snapshot. A rejected stale attempt returns to state/context initialization.
 
-An upgrade from the original queue protocol or fenced protocols 2/3/4/5 requires a
-coordinated restart. Protocol 6 preserves the 2848-byte global layout and the
-device-plugin process-memory offsets. The local layout grows to 6768 bytes. The normal
+An upgrade from the original queue protocol or fenced protocols 2–6 requires a
+coordinated restart. Protocol 7 uses Linux `CLOCK_MONOTONIC` microseconds for
+heartbeats, the global turn watchdog and host-side measurement-entry timestamps.
+The report start field also encodes device-clock and elapsed-only samples.
+Processes
+sharing the global registry must use the same Linux time namespace. Processes
+sharing a local file must also use the same PID namespace and the same global
+registry. Global and local sizes are 2848 and 6768 bytes, respectively. The device
+plugin's offsets and the local `initialized` values (0/1) remain compatible. The normal
 ticket word at local offset 40 now stores the balance in its low 21 bits and the
 batch ID in its upper 43 bits. Diagnostic readers must decode that word; old
 workers must not share these files. Batch tags are never reused: after the maximum
@@ -55,9 +60,26 @@ these counts with their completed reports. Timing averages exclude debited
 reservations rejected by the admission post-check.
 Permanent publication failure stops the manager and releases its lease through
 supervisor cleanup before the next bounded election retry.
-Equal file sizes do not imply protocol compatibility.
-An incompatible registry exits with code 78 instead of starting an unlimited
-worker; repeatedly restarting a Pod cannot repair that registry.
+Use a filesystem supporting hard links for both shared-memory directories.
+Keep shared files for the lifetime of participants on the current boot. After a
+node reboot, start with fresh files before resuming workloads.
+
+A fresh local file is sized before publishing its final path. An interrupted
+creation can leave a temporary sibling, which does not block a later creator.
+An existing file must have the expected size and is never resized. The policy
+and quotas are bound to the local file before the first election and checked
+again on takeover. The low word of each process owner is still its signed PID.
+The former padding holds the low 32 bits of its procfs start time so the reaper
+can reject a reused PID. If procfs identity is unavailable, reaping retains
+an otherwise live owner's charge.
+
+Normal and overdraft tickets require a fresh local manager heartbeat. If a fresh
+lease is absent for five seconds after a waiting worker detects its loss, the
+process exits with status 78.
+Waiting for a live manager to receive its turn can take longer. A timing report
+waits for admitted native launches in that context to return before placing its
+tail event. The manager still has a bounded report deadline. An incompatible
+registry or local configuration also exits with status 78.
 
 1. Back up the workload configuration and installed artifacts. With KServe, pause
    the InferenceServices using the controller's stop mechanism.
@@ -93,13 +115,12 @@ DCMI 查询在全新进程中执行，由独立 subreaper 超时终止并回收�
 空闲、不完整、未计时及延迟报告不更新执行时间估计。等待中的 manager 单独维持心跳，
 代次校验防止被替换的 manager 修改继任者状态。spatial manager 只维护内存状态，
 不参与计算轮转。这些期限不会抢占已提交的设备算子。
-五毫秒延迟判断只计算 worker 进入测量前的等待；进入测量后的设备同步即使超过五毫秒，
+五毫秒延迟判断只计算 worker 进入测量前的等待。进入测量后的设备执行即使超过五毫秒，
 仍可在 500 毫秒报告期限内提交有效样本。缺失或过期的测量入口时间戳会使样本失效。
 
-只有全部 SDK 计时调用成功才发布有效耗时。同一 context 的批次准入多条 stream 时，
-使用不计时的设备排空，避免只测最后一条流或强制改变应用流之间的执行顺序。
-计时失败也回退到该排空路径；排空本身失败时进程以 78 退出，不会继续发布完成报告
-并提交新工作。单 stream 批次仍使用原有事件计时路径。
+采集线程等原生提交返回，再给各参与 stream 记录结束事件并轮询，不同步整个设备或
+阻塞提交队列。单 stream 批次可上报设备时钟区间，单参与者也可只上报耗时。
+不完整、多 stream 或无效的计时样本不更新均值。
 
 新 client 会等待已发布且存活的 manager 租约，并核对显存和计算额度。
 选主及清理会先撤销本地就绪标记，残留的 initialized 不能单独授权复用旧额度。
@@ -108,16 +129,31 @@ DCMI 查询在全新进程中执行，由独立 subreaper 超时终止并回收�
 普通令牌将批次号和余额绑定在同一个原子值中。跨轮次暂停的 worker 不能用旧快照
 消耗新批次的令牌；过期尝试会重新检查状态并初始化当前批次的上下文。
 
-旧队列协议及协议 2/3/4/5 升级到协议 6 必须协调停机。全局结构仍为 2848 字节，
-本地结构增至 6768 字节，保留设备插件读取的进程显存偏移。本地偏移 40 的普通令牌字
+旧队列协议及协议 2–6 升级到协议 7 必须协调停机。心跳、全局调度权看门狗和主机侧
+测量入口使用 Linux `CLOCK_MONOTONIC` 微秒。报告起始字段还区分设备时钟和仅耗时样本。
+同一个全局注册表的参与者必须处在同一
+Linux time namespace。共享本地文件的进程还必须处在同一 PID namespace，并使用同一个
+全局注册表。全局和本地结构分别为 2848、6768 字节。设备插件的读取偏移和
+`initialized` 的 0/1 取值保持兼容。本地偏移 40 的普通令牌字
 改为低 21 位存余额、高 43 位存批次号；诊断工具必须解码，旧 worker 不能共享这些文件。
 批次号不回绕复用，达到 43 位上限后停止准入，需要协调停机并重建共享状态。
 32 个 worker 的测量入口时间戳仍从偏移 6256 开始。
 偏移 6512 新增 32 个实际准入计数，与完成报告的 batch 一起发布。
 耗时均值使用这些计数，排除扣款后被准入复核拒绝的预留。
 永久发布失败会退出 manager，由 supervisor 清理租约后再按有界周期重试选主。
-文件大小相同不代表协议兼容。
-不兼容时进程以 78 退出，单独反复重启 Pod 无法恢复。
+两个共享内存目录都需要支持硬链接。共享文件只供本次节点启动期间的参与者使用，
+节点重启后应使用新文件恢复业务。
+
+本地文件先定长再发布正式路径。创建者中途退出可能留下临时文件，后继可重新创建。
+已有文件大小必须符合预期，运行时不会调整它。首次选主前会绑定策略和配额，接管时
+复核。进程槽位的低 32 位仍为有符号 PID，原填充区记录 procfs 启动时间的低 32 位，
+用于识别被复用的 PID。procfs 无法确认时，仍存活的进程保留其显存额度占用。
+
+普通与透支准入均要求本地 manager 心跳有效。等待者发现租约失效，且持续五秒未恢复时，
+进程以 78 退出。manager 仍存活时，
+等待全局轮转可以超过十秒。同一 context 中已准入的 native launch 返回前，worker
+不会插入批次结束事件。manager 等待报告仍有上限。注册表或本地配置不兼容也会以
+78 退出。
 
 按上述步骤备份配置、暂停同卡全部服务、确认映射退出，再安装成对产物并归档旧共享状态。
 恢复时让库重新创建文件，注意当前路径追加 `.device-<物理卡 ID>`。

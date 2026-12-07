@@ -9,6 +9,8 @@ pub mod setup;
 // =========================================================================================
 
 pub const MAX_MANAGERS: usize = 64;
+// Protocol 7 stores shared timestamps in CLOCK_MONOTONIC microseconds.
+pub(crate) const REGISTRY_PROTOCOL: u32 = 0x564e_5037;
 
 #[repr(C)]
 pub struct GlobalManagerSlot {
@@ -17,7 +19,7 @@ pub struct GlobalManagerSlot {
     // registry transaction lock. Distinguishes a reused global slot.
     pub generation: AtomicU32,
     pub avg_kernel_time: AtomicU64,
-    pub last_heartbeat: AtomicU64,
+    pub last_heartbeat: AtomicU64, // CLOCK_MONOTONIC microseconds
     pub is_active: AtomicU32,
     pub compute_limit: AtomicU64,
 }
@@ -125,12 +127,55 @@ pub(crate) const REPORT_DEVICE_CLOCK: u64 = 1 << 63;
 pub(crate) const REPORT_ELAPSED_ONLY: u64 = 1 << 62;
 pub(crate) const REPORT_CLOCK_MASK: u64 = REPORT_DEVICE_CLOCK | REPORT_ELAPSED_ONLY;
 
+/// One atomic owner lets a reaper distinguish separate lifetimes of a reused
+/// PID. The low word is still the signed PID read by the device plugin.
+#[repr(transparent)]
+#[derive(Debug)]
+pub struct ProcessOwner(AtomicU64);
+
+impl ProcessOwner {
+    pub(crate) fn encode(pid: i32, start_ticks: u32) -> u64 {
+        u64::from(pid as u32) | (u64::from(start_ticks) << 32)
+    }
+
+    pub(crate) fn pid(owner: u64) -> i32 {
+        owner as i32
+    }
+
+    pub(crate) fn start_ticks(owner: u64) -> u32 {
+        (owner >> 32) as u32
+    }
+
+    pub(crate) fn snapshot(&self) -> u64 {
+        self.0.load(Ordering::SeqCst)
+    }
+
+    pub fn load(&self, order: Ordering) -> i32 {
+        Self::pid(self.0.load(order))
+    }
+
+    pub(crate) fn publish(&self, owner: u64) {
+        self.0.store(owner, Ordering::SeqCst);
+    }
+
+    pub(crate) fn replace(&self, old: u64, new: u64) -> bool {
+        self.0
+            .compare_exchange(old, new, Ordering::SeqCst, Ordering::SeqCst)
+            .is_ok()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn store(&self, pid: i32, order: Ordering) {
+        self.0.store(Self::encode(pid, 0), order);
+    }
+}
+
 #[repr(C)]
 #[derive(Debug)]
 pub struct ProcessSlot {
-    pub pid: AtomicI32,                        // container PID; 0 = free
-    pub hbm_used: [AtomicU64; NPU_DEVICE_MAX], // per-device HBM bytes; 4B pad precedes (host_pid removed)
-    pub is_active: AtomicU32,                  // 1 = registered
+    pub pid: ProcessOwner, // container PID and lifetime; zero = free
+    pub hbm_used: [AtomicU64; NPU_DEVICE_MAX], // per-device HBM bytes
+    pub is_active: AtomicU32, // 1 = registered
 }
 
 // The device-plugin monitor reads ProcessSlot by hardcoded byte offsets; lock the layout
@@ -150,6 +195,8 @@ pub struct LocalContainerShmem {
     pub compute_limit: AtomicU64,
 
     pub state: AtomicU32,
+    // Former alignment padding. Nonzero commits this local domain configuration.
+    pub policy_id: AtomicU32,
     pub batch_id: AtomicU64,
 
     pub tokens_remaining: NormalTokens,
@@ -188,6 +235,7 @@ const _: () = {
     assert!(std::mem::size_of::<GlobalRegistry>() == 2848);
     assert!(std::mem::size_of::<LocalContainerShmem>() == 6768);
     assert!(std::mem::size_of::<NormalTokens>() == 8);
+    assert!(std::mem::offset_of!(LocalContainerShmem, policy_id) == 28);
     assert!(std::mem::offset_of!(LocalContainerShmem, tokens_remaining) == 40);
     assert!(std::mem::offset_of!(GlobalManagerSlot, compute_limit) == 32);
     assert!(std::mem::offset_of!(LocalContainerShmem, compute_limit) == 16);
@@ -199,7 +247,7 @@ const _: () = {
     assert!(std::mem::offset_of!(LocalContainerShmem, admitted_tokens) == 6512);
 };
 
-/// Comparable across processes on the same host, unaffected by wall-clock changes.
+/// Comparable across processes in the same Linux time namespace.
 /// Zero means no usable timestamp; callers must reject that timing sample.
 pub fn monotonic_time_us() -> u64 {
     let mut time: libc::timespec = unsafe { std::mem::zeroed() };
@@ -211,6 +259,20 @@ pub fn monotonic_time_us() -> u64 {
         .and_then(|seconds| seconds.checked_mul(1_000_000))
         .and_then(|micros| micros.checked_add(time.tv_nsec as u64 / 1000))
         .unwrap_or(0)
+}
+
+pub(crate) fn heartbeat_is_fresh(now: u64, heartbeat: u64, timeout: u64) -> bool {
+    heartbeat != 0 && now.checked_sub(heartbeat).is_some_and(|age| age <= timeout)
+}
+
+#[cfg(test)]
+#[test]
+fn heartbeat_rejects_missing_future_and_expired_timestamps() {
+    assert!(heartbeat_is_fresh(120, 100, 20));
+    assert!(!heartbeat_is_fresh(121, 100, 20));
+    assert!(!heartbeat_is_fresh(99, 100, 20));
+    assert!(!heartbeat_is_fresh(0, 100, 20));
+    assert!(!heartbeat_is_fresh(10, 0, 20));
 }
 
 #[cfg(test)]

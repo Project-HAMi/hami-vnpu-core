@@ -89,6 +89,7 @@ int main(int argc, char **argv) {
 }
 C
 cat > "$fixture/probe.c" <<'C'
+#define _GNU_SOURCE
 #include <dlfcn.h>
 #include <stdint.h>
 #include <stdlib.h>
@@ -165,8 +166,8 @@ done
 
 # An incompatible legacy registry must terminate the application, not allow
 # the old worker-startup timeout to fall back to an unlimited stub.
-# Reject the original queue and protocols predating batch-tagged normal tickets.
-for marker in '\001\000\000\000' '\062\120\116\126' '\063\120\116\126' '\064\120\116\126' '\065\120\116\126'; do
+# Reject the original queue and protocols predating monotonic heartbeats.
+for marker in '\001\000\000\000' '\062\120\116\126' '\063\120\116\126' '\064\120\116\126' '\065\120\116\126' '\066\120\116\126'; do
 dd if=/dev/zero of="$fixture/legacy.device-0" bs=2848 count=1 status=none
 printf '%b' "$marker" | dd of="$fixture/legacy.device-0" bs=1 seek=16 conv=notrunc status=none
 set +e
@@ -274,6 +275,7 @@ done
 # Use the actual interceptor and helper after chdir both before manager startup
 # and between successful periodic queries. No test-only helper-path export.
 cat > "$fixture/chdir-probe.c" <<'C'
+#define _GNU_SOURCE
 #include <dlfcn.h>
 #include <stdint.h>
 #include <stdio.h>

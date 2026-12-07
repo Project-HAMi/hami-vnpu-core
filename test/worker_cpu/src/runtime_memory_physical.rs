@@ -16,6 +16,7 @@ mod runtime_memory_physical {
     }
 
     static ALLOC_RESULT: AtomicU64 = AtomicU64::new(0);
+    static DELEGATE_TO_LEGACY: AtomicBool = AtomicBool::new(false);
     static FIXED_HANDLE: AtomicU64 = AtomicU64::new(0);
     static SEEN_TARGET_USED: AtomicU64 = AtomicU64::new(0);
 
@@ -97,7 +98,15 @@ mod runtime_memory_physical {
             if !matches!(target, 0 | 1) {
                 return Some(107001);
             }
+            if DELEGATE_TO_LEGACY.load(Ordering::Acquire) {
+                let prop = [1u32, target as u32];
+                return Some(crate::actual_hook::rtMallocPhysical(
+                    args[0], args[1], prop.as_ptr() as u64, 0,
+                ));
+            }
             target
+        } else if name == "rtMallocPhysical" {
+            (unsafe { *(args[2] as *const [u32; 2]) })[1] as i32
         } else if name == "rtMalloc" {
             crate::externed_api::current_device()
         } else {
@@ -118,6 +127,20 @@ mod runtime_memory_physical {
             unsafe { *(args[0] as *mut u64) = handle };
         }
         Some(rc)
+    }
+
+    #[test]
+    fn delegated_physical_allocator_charges_target_once() {
+        let (first, target) = install(64);
+        DELEGATE_TO_LEGACY.store(true, Ordering::Release);
+        let mut handle = 0;
+        assert_eq!(configured(&mut handle, 50, &[device(1)]), 0);
+        assert_ne!(handle, 0);
+        assert_eq!(SEEN_TARGET_USED.load(Ordering::Acquire), 50);
+        balance(&first, 0);
+        balance(&target, 50);
+        assert_eq!(crate::actual_hook::rtFreePhysical(handle), 0);
+        balance(&target, 0);
     }
 
     #[test]
