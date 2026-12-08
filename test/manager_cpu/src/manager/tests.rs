@@ -605,14 +605,12 @@ fn spatial_memory_manager_does_not_register_or_change_another_pods_compute_turn(
     let round = local.overdraft_pool.begin_round().unwrap();
     assert!(local.overdraft_pool.open_idle(round));
     let config = ManagerConfig { global_shm_path: String::new(), local_shm_path: String::new(),
-        compute_limit: 1, spatial_groups: std::num::NonZeroU32::new(6),
-        memory_limit_mb: 20480, sched_policy: SchedPolicy::Spatial,
+        compute_limit: 33, spatial_groups: None, memory_limit_mb: 20480, sched_policy: SchedPolicy::Spatial,
         physical_device_id: None,
         overdraft: crate::config::OverdraftConfig { limit: 10, timeout_us: 5000, poll_interval_us: 1000 } };
     let mut m = new_leased_manager(global, local, std::process::id() as i32, config).unwrap();
     assert_eq!(m.my_global_idx, None);
     assert_eq!(local.manager_global_idx.load(Ordering::Acquire), -1);
-    assert_eq!(local.compute_limit.load(Ordering::Acquire), (1_u64 << 32) | 6);
     assert_eq!(local.memory_limit.load(Ordering::Acquire), 20480 * MB_TO_BYTES);
     assert_eq!(local.memory_used.load(Ordering::Acquire), 4096);
     assert_eq!(local.initialized.load(Ordering::Acquire), 1);

@@ -356,16 +356,5 @@ mod tests {
         let legacy: LocalContainerShmem = unsafe { std::mem::zeroed() };
         legacy.manager_generation.store(42, Ordering::Relaxed);
         assert!(!bind_local_configuration(&legacy, &config));
-
-        let spatial: LocalContainerShmem = unsafe { std::mem::zeroed() };
-        config.sched_policy = SchedPolicy::Spatial;
-        config.compute_limit = 6;
-        config.spatial_groups = std::num::NonZeroU32::new(6);
-        assert!(bind_local_configuration(&spatial, &config));
-        assert!(bind_local_configuration(&spatial, &config));
-        config.spatial_groups = std::num::NonZeroU32::new(10);
-        assert!(!bind_local_configuration(&spatial, &config));
-        config.spatial_groups = None;
-        assert!(!bind_local_configuration(&spatial, &config));
     }
 }

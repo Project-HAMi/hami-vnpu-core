@@ -2,7 +2,7 @@
 
 [中文](scheduling-policies.zh-CN.md) · [Configuration reference](configuration.md)
 
-Set `NPU_SCHED_POLICY` to `dynamic`, `fixed`, `overdraft`, or `spatial`. All four policies retain shared HBM accounting; they differ in how they control compute. `NPU_COMPUTE_LIMIT` must be an integer from `1` to `100`, but its meaning depends on the policy.
+Set `NPU_SCHED_POLICY` to `dynamic`, `fixed`, `overdraft`, or `spatial`. All four policies retain shared HBM accounting and control compute differently. `NPU_COMPUTE_LIMIT` accepts integers from `1` to `100` for all policies and `groups:N` for `spatial`.
 
 The core library defaults to `spatial` and `NPU_COMPUTE_LIMIT=1`. Set the compute limit explicitly for your workload, and select a time-based policy explicitly when required. The core reads these settings directly from each participating application's environment. Deployments upgrading from the previous Dynamic default should set `NPU_SCHED_POLICY=dynamic` to preserve that behavior. `NPU_GLOBAL_SHM_PATH` remains required for manager configuration under every policy.
 

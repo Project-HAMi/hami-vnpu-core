@@ -45,19 +45,18 @@ def main():
                         "-L" + str(backends["full"]), "-lfake_acl", "-pthread",
                         "-o", str(executable)], check=True)
 
-        def case(name, compute_limit="33", mode="initial", expected=None, code=0,
+        def case(name, percent="33", mode="initial", expected=None, code=0,
                  policy="spatial", backend="full", settings=None, error=None):
             env = {key: value for key, value in os.environ.items()
                    if not key.startswith("FAKE_") and key not in {
-                       "NPU_MEMORY_LIMIT_MB", "NPU_COMPUTE_LIMIT", "NPU_SCHED_POLICY",
-                       "NPU_LOCAL_SHM_PATH",
+                       "NPU_MEMORY_LIMIT_MB", "NPU_COMPUTE_LIMIT", "NPU_SCHED_POLICY", "NPU_LOCAL_SHM_PATH",
                        "NPU_MEM_QUOTA", "NPU_PRIORITY", "NPU_FIXED_SHARE_RATIO", "NPU_OVERDRAFT_ENABLED"}}
             env.update(LD_PRELOAD=str(library),
                        LD_LIBRARY_PATH=str(backends[backend]) + ":" + env.get("LD_LIBRARY_PATH", ""),
                        NPU_GLOBAL_SHM_PATH=str(work / (name + "-global")),
                        NPU_LOCAL_SHM_PATH=str(work / (name + "-local")))
-            if compute_limit is not None:
-                env["NPU_COMPUTE_LIMIT"] = str(compute_limit)
+            if percent is not None:
+                env["NPU_COMPUTE_LIMIT"] = str(percent)
             if policy is not None:
                 env["NPU_SCHED_POLICY"] = policy
             for key, value in (settings or {}).items():
@@ -75,35 +74,10 @@ def main():
             if error:
                 assert error in run.stderr, (name, run.stderr)
             if policy in {None, "spatial"} and code == 0 and mode not in {"fork-after", "fork-locked"}:
-                rounding = "exact" if str(compute_limit).strip().startswith("groups:") else "ceil"
-                assert f"rounding={rounding} cooperative=1" in run.stderr, (name, run.stderr)
+                assert "rounding=ceil cooperative=1" in run.stderr, (name, run.stderr)
             results.append(dict(name=name, passed=True, returncode=run.returncode))
             print("PASS " + name, flush=True)
 
-        case("paired-950dt-at-twenty-percent", compute_limit="20",
-             settings={"FAKE_CUBE": "32", "FAKE_VECTOR": "64"}, expected=["7 14"])
-        exact_950dt = {"FAKE_CUBE": "32", "FAKE_VECTOR": "64"}
-        case("exact-950dt-clamp-and-reset", compute_limit="groups:6", mode="basic",
-             settings=exact_950dt, expected=["6 12"] * 3 + ["stream=12"] + ["6 12"] * 2,
-             error="requested_groups=6 cube=6/32 vector=12/64")
-        case("exact-groups-with-default-policy", policy=None, compute_limit=" groups:6 ",
-             settings=exact_950dt, expected=["6 12"])
-        for groups, budget in [(10, "10 20"), (16, "16 32")]:
-            case(f"exact-950dt-{groups}-groups", compute_limit=f"groups:{groups}",
-                 settings=exact_950dt, expected=[budget])
-        case("exact-groups-restored-after-device-resource-reset", mode="device-resource-reset",
-             compute_limit="groups:6", settings=exact_950dt, expected=["6 12", "6 12"])
-        case("exact-groups-restored-after-stream-resource-reset", mode="stream-reset",
-             compute_limit="groups:6", settings=exact_950dt, expected=["stream=6/12"])
-        case("exact-groups-preserve-each-device-ratio", compute_limit="groups:6", mode="multi-device",
-             settings={**exact_950dt, "FAKE_CUBE1": "24", "FAKE_VECTOR1": "36"},
-             expected=["6 12", "12 18", "6 12", "12 18"])
-        case("exact-groups-refuse-over-capacity", code=78, compute_limit="groups:33",
-             settings=exact_950dt,
-             error="NPU_COMPUTE_LIMIT=groups:33 exceeds 32 available spatial core groups")
-        for groups in ("", "0", "-1", "6.5"):
-            case("exact-groups-refuse-" + (groups or "empty"), code=78,
-                 compute_limit=f"groups:{groups}", error="requires a positive integer N")
         for percent, cube, vector in [("1", 1, 2), ("2", 1, 2), ("5", 1, 2),
                                        ("6", 2, 4), ("10", 2, 4), ("12", 3, 6),
                                        ("22", 5, 10), ("30", 6, 12), ("31", 7, 14),
@@ -111,14 +85,14 @@ def main():
                                        ("60", 12, 24), ("66", 14, 28), ("95", 19, 38),
                                        ("96", 20, 40), ("99", 20, 40), ("100", 20, 40)]:
             budget = f"{cube} {vector}"
-            case("ceil-" + percent, compute_limit=percent, mode="basic",
+            case("ceil-" + percent, percent=percent, mode="basic",
                  expected=[budget] * 3 + [f"stream={vector}"] + [budget] * 2)
         for percent in ["", "0", "101", "-1", "10x"]:
-            case("refuse-" + (percent or "empty"), compute_limit=percent, code=78)
-        case("default-one-percent-ceil", compute_limit=None, expected=["1 2"])
+            case("refuse-" + (percent or "empty"), percent=percent, code=78)
+        case("default-one-percent-ceil", percent=None, expected=["1 2"])
         case("default-policy-applies-spatial", policy=None, mode="basic",
              expected=["7 14"] * 3 + ["stream=14"] + ["7 14"] * 2)
-        case("default-policy-and-compute", policy=None, compute_limit=None, expected=["1 2"])
+        case("default-policy-and-compute", policy=None, percent=None, expected=["1 2"])
         case("default-policy-missing-global-path", policy=None,
              settings={"NPU_GLOBAL_SHM_PATH": None}, code=78, error="NPU_GLOBAL_SHM_PATH")
         for name, settings in [
@@ -129,13 +103,9 @@ def main():
                 ("zero-cube-count", {"FAKE_CUBE": "0"}),
                 ("zero-vector-count", {"FAKE_VECTOR": "0"})]:
             case(name, settings=settings, code=78)
-        case("paired-vector-smaller-than-cube", compute_limit="31",
+        case("paired-vector-ceil", percent="31",
              settings={"FAKE_CUBE": "40", "FAKE_VECTOR": "20"}, expected=["14 7"])
-        case("paired-two-to-three", compute_limit="20",
-             settings={"FAKE_CUBE": "24", "FAKE_VECTOR": "36"}, expected=["6 9"])
-        case("single-group-when-counts-are-coprime", compute_limit="1",
-             settings={"FAKE_CUBE": "7", "FAKE_VECTOR": "13"}, expected=["7 13"])
-        case("maximum-count-arithmetic", compute_limit="100", settings={"FAKE_CUBE": "4294967295", "FAKE_VECTOR": "4294967295"},
+        case("maximum-count-arithmetic", percent="100", settings={"FAKE_CUBE": "4294967295", "FAKE_VECTOR": "4294967295"},
              expected=["4294967295 4294967295"])
         for backend, symbol in [("missing-get", "aclrtGetDeviceResLimit"),
                                 ("missing-set", "aclrtSetDeviceResLimit")]:

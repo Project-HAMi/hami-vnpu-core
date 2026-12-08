@@ -11,10 +11,7 @@ compute workload is used. Existing runtime/DCMI link dependencies must be
 resolvable. The fake backend and all test processes are temporary and bounded.
 
 Cases cover rounding whole Cube/Vector groups up across percentage boundaries,
-including 20% = 7 Cube / 14 Vector on a 32/64 device and 1% = 1 Cube / 2 Vector
-on a 20/40 device. Exact `groups:6`, `groups:10`, and `groups:16` values on a
-32/64 device cover full-card planning, readback, and resource resets.
-Cases also cover other ratios and a device with one group.
+including 31% = 7 Cube / 14 Vector and 1% = 1 Cube / 2 Vector on a 20/40 device.
 Upward rounding is always accepted; invalid percentages and zero physical resource
 counts still fail. Cases also cover original error returns, optional API absence,
 readback failures, the default spatial budget when the policy is unset, required

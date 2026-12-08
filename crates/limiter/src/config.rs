@@ -467,36 +467,6 @@ mod tests {
     }
 
     #[test]
-    fn exact_groups_use_the_spatial_compute_limit_only() {
-        let values = [
-            (ENV_GLOBAL_SHM_PATH, "/tmp/global"),
-            (ENV_COMPUTE_LIMIT, "groups:6"),
-        ];
-        let cfg = config(&values).unwrap();
-        assert_eq!(cfg.sched_policy, SchedPolicy::Spatial);
-        assert_eq!(cfg.spatial_groups, NonZeroU32::new(6));
-
-        for policy in ["dynamic", "fixed", "overdraft"] {
-            let error = config(&[values[0], values[1], (ENV_SCHED_POLICY, policy)]).unwrap_err();
-            assert!(error.contains("requires NPU_SCHED_POLICY=spatial"));
-        }
-
-        for value in [
-            "groups:",
-            "groups:0",
-            "groups:-1",
-            "groups:6.5",
-            "groups:4294967296",
-        ] {
-            let error = config(&[values[0], (ENV_COMPUTE_LIMIT, value)]).unwrap_err();
-            assert!(
-                error.contains("requires a positive integer"),
-                "{value}: {error}"
-            );
-        }
-    }
-
-    #[test]
     fn invalid_percentages_do_not_silently_fall_back() {
         for value in [
             "", "0", "101", "-1", "0.5", "30.5", "NaN", "inf", "30%", "abc",

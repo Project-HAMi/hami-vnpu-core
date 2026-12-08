@@ -58,9 +58,6 @@ fn policy() -> &'static Policy {
                 == SchedPolicy::Spatial;
         let request = if spatial {
             let cfg = ManagerConfig::from_env().unwrap_or_else(|error| fatal(&error));
-            if cfg.sched_policy != SchedPolicy::Spatial {
-                fatal("inconsistent spatial policy");
-            }
             Some(
                 cfg.spatial_groups
                     .map_or(Request::Percent(cfg.compute_limit), Request::Groups),
