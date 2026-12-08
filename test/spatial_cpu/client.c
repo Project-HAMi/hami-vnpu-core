@@ -73,7 +73,7 @@ static void *select_distinct(void *argument) {
             || aclrtSetStreamResLimit(stream, 0, 100)
             || aclrtSetStreamResLimit(stream, 1, 100)) return (void *)(uintptr_t)1;
         if (fake_stream_snapshot(stream, 0) != (device ? 14u : 7u)
-            || fake_stream_snapshot(stream, 1) != (device ? 27u : 14u)) return (void *)(uintptr_t)2;
+            || fake_stream_snapshot(stream, 1) != (device ? 28u : 14u)) return (void *)(uintptr_t)2;
         if (aclrtDestroyStream(stream)) return (void *)(uintptr_t)3;
     }
     return 0;

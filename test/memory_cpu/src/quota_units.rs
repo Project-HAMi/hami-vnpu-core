@@ -14,7 +14,7 @@ fn quota_conversion_preserves_normal_values_and_never_wraps_to_unlimited() {
         }));
         let config = ManagerConfig {
             physical_device_id: None, global_shm_path: String::new(), local_shm_path: String::new(),
-            compute_limit: 50, memory_limit_mb: mb, sched_policy: SchedPolicy::Dynamic,
+            compute_limit: 50, spatial_groups: None, memory_limit_mb: mb, sched_policy: SchedPolicy::Dynamic,
             overdraft: OverdraftConfig { limit: 10, timeout_us: 5000, poll_interval_us: 1000 },
         };
         let path =

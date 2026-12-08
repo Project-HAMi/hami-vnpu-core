@@ -194,7 +194,7 @@ fn run_configured(physical_device_id: Option<u32>) {
 fn bind_local_configuration(local: &LocalContainerShmem, config: &ManagerConfig) -> bool {
     let policy = config.sched_policy.shared_id();
     let memory_bytes = config.memory_limit_mb * 1024 * 1024;
-    let compute_limit = u64::from(config.compute_limit);
+    let compute_limit = config.shared_compute_limit();
     let existing_policy = local.policy_id.load(Ordering::Acquire);
     if existing_policy != 0 {
         return existing_policy == policy
@@ -330,6 +330,7 @@ mod tests {
             local_shm_path: String::new(),
             physical_device_id: Some(0),
             compute_limit: 25,
+            spatial_groups: None,
             memory_limit_mb: 42,
             sched_policy: SchedPolicy::Fixed,
             overdraft: crate::config::OverdraftConfig {
@@ -355,5 +356,16 @@ mod tests {
         let legacy: LocalContainerShmem = unsafe { std::mem::zeroed() };
         legacy.manager_generation.store(42, Ordering::Relaxed);
         assert!(!bind_local_configuration(&legacy, &config));
+
+        let spatial: LocalContainerShmem = unsafe { std::mem::zeroed() };
+        config.sched_policy = SchedPolicy::Spatial;
+        config.compute_limit = 6;
+        config.spatial_groups = std::num::NonZeroU32::new(6);
+        assert!(bind_local_configuration(&spatial, &config));
+        assert!(bind_local_configuration(&spatial, &config));
+        config.spatial_groups = std::num::NonZeroU32::new(10);
+        assert!(!bind_local_configuration(&spatial, &config));
+        config.spatial_groups = None;
+        assert!(!bind_local_configuration(&spatial, &config));
     }
 }

@@ -11,7 +11,7 @@
 | `NPU_GLOBAL_SHM_PATH` | 受控工作负载必填 | 位于可读写、宿主机共享目录中的非空文件路径。需要在同一设备上进行时分协调的工作负载应访问同一个底层注册表文件。库会创建文件，无须手动创建或调整大小。`spatial` 的 manager 配置也需要该变量。 |
 | `NPU_LOCAL_SHM_PATH` | `/tmp/vnpu_local_shmem` | 由应用进程组成的一个记账/调度组的非空文件路径。组内参与进程须访问同一个底层文件；独立组使用不同文件。 |
 | `NPU_MEMORY_LIMIT_MB` | `0` | 非负整数。虽然名称为 `_MB`，实际单位为 MiB，`1` 对应 `1,048,576` 字节。`0` 关闭 HBM 配额。转换为 `u64` 字节数时会溢出的值被拒绝。 |
-| `NPU_COMPUTE_LIMIT` | `1` | `1`～`100` 的整数。`dynamic`/`overdraft` 中为相对份额，`fixed` 中为运行/休息目标百分比，`spatial` 中为每进程的 Cube/Vector 协作预算百分比。请按工作负载显式设置。 |
+| `NPU_COMPUTE_LIMIT` | `1` | `1`～`100` 的整数。`dynamic`/`overdraft` 中为相对份额，`fixed` 中为运行/休息目标百分比，`spatial` 中为每进程的核组预算百分比。空分也接受 `groups:N`，以正整数指定精确核组数。使用[整卡规划工具](spatial-policy.md#planning-a-full-card)协调同卡进程的预算。 |
 | `NPU_SCHED_POLICY` | `spatial` | 仅接受 `dynamic`、`fixed`、`overdraft`、`spatial`。去除首尾空白，core 的策略名区分大小写。详见[策略利弊](scheduling-policies.zh-CN.md)。 |
 
 同一组环境变量分别作用于每张选中的物理卡。`NPU_MEMORY_LIMIT_MB=20480` 表示**每张卡各有 20 GiB**，由组内使用该卡的进程共享；卡 A 的用量不占用卡 B 的额度。不需要逐卡配置列表。每张卡的时分调度状态和令牌也独立。`spatial` 算力预算分别作用于每个进程/设备；增加 worker 进程不会在进程之间平分该预算。
@@ -34,7 +34,7 @@ LD_PRELOAD=/opt/hami/libvnpu.so python3 your_model.py
 
 每张物理卡首次进入被拦截的 NPU 路径时，库为该卡延迟启动 supervisor。共享本地 SHM 的进程选出进程内 manager，无须另起 manager 程序。宿主进程至少运行三秒后才参加选举；worker 最多等待十秒，等待本地 SHM 完成初始化。
 
-共享本地文件的进程必须采用相同策略、配额、全局注册表路径和 PID namespace，且能互相读取 `/proc/<pid>/stat`。库通过这些 PID 完成选举及退出进程清理。配置一致性需要部署保证，SHM 不会校验配置指纹。如果一个组跨越容器等隔离边界，需要显式安排共享文件访问和共享 PID namespace。
+共享本地文件的进程必须采用相同策略、配额、全局注册表路径和 PID namespace，且能互相读取 `/proc/<pid>/stat`。本地文件校验策略和配额，包括算力配置的单位。组跨越容器等隔离边界时，部署需提供共享文件和共享 PID namespace。
 
 升级库、切换策略或配置时，先停止所有使用该本地文件的进程，再使用全新的本地 SHM 文件启动。参与进程仍在映射文件时，不要截断、删除或重建 SHM。追加字段保留了监控偏移，不代表新旧进程映射可以混用。打开全局注册表时会等待文件至少达到当前布局大小，随后 supervisor 在注册表事务内校验 `REGISTRY_PROTOCOL`。不兼容的调度协议会使进程以状态码 `78` 退出。请遵循[调度升级流程](scheduler-upgrade.md)，只有全部使用者停止后才能替换注册表。
 

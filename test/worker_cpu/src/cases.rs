@@ -739,7 +739,7 @@ fn ready_manager_fixture() -> (&'static LocalContainerShmem, ManagerConfig, u64)
     let shared = Box::leak(Box::new(unsafe { std::mem::zeroed::<LocalContainerShmem>() }));
     let config = ManagerConfig {
         global_shm_path: String::new(), local_shm_path: String::new(), physical_device_id: Some(0),
-        compute_limit: 50, memory_limit_mb: 1, sched_policy: SchedPolicy::Dynamic,
+        compute_limit: 50, spatial_groups: None, memory_limit_mb: 1, sched_policy: SchedPolicy::Dynamic,
         overdraft: crate::config::OverdraftConfig { limit:10, timeout_us:5000, poll_interval_us:1000 },
     };
     let now = 5_000_000;

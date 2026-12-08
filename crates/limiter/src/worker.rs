@@ -618,7 +618,7 @@ impl SchedulerClient {
             && shared.policy_id.load(Ordering::Acquire) == config.sched_policy.shared_id()
             && shared.memory_limit.load(Ordering::Acquire)
                 == config.memory_limit_mb * 1024 * 1024
-            && shared.compute_limit.load(Ordering::Acquire) == u64::from(config.compute_limit)
+            && shared.compute_limit.load(Ordering::Acquire) == config.shared_compute_limit()
             && shared.overdraft_limit.load(Ordering::Acquire) == expected_overdraft
             && proc_alive(pid)
             // Election invalidates initialized before replacing the lease;
