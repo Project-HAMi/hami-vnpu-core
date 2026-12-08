@@ -2,7 +2,7 @@
 
 [中文](scheduling-policies.zh-CN.md) · [Configuration reference](configuration.md)
 
-Set `NPU_SCHED_POLICY` to `dynamic`, `fixed`, `overdraft`, or `spatial`. All four policies retain shared HBM accounting; they differ in how they control compute. `NPU_COMPUTE_LIMIT` must be an integer from `1` to `100`, but its meaning depends on the policy.
+Set `NPU_SCHED_POLICY` to `dynamic`, `fixed`, `overdraft`, or `spatial`. All four policies retain shared HBM accounting and control compute differently. `NPU_COMPUTE_LIMIT` accepts integers from `1` to `100` for all policies and `groups:N` for `spatial`.
 
 The core library defaults to `spatial` and `NPU_COMPUTE_LIMIT=1`. Set the compute limit explicitly for your workload, and select a time-based policy explicitly when required. The core reads these settings directly from each participating application's environment. Deployments upgrading from the previous Dynamic default should set `NPU_SCHED_POLICY=dynamic` to preserve that behavior. `NPU_GLOBAL_SHM_PATH` remains required for manager configuration under every policy.
 
@@ -43,20 +43,20 @@ An empty, open pool can be refilled after the waiting call reaches its threshold
 
 ## `spatial`: cooperative core budgets
 
-For each process and device, the library calculates Cube and Vector budgets independently:
+For each process and device, the library applies a numeric `NPU_COMPUTE_LIMIT` to the
+number of core groups and rounds up to a whole group. Each group preserves the
+device's original Cube-to-Vector ratio. The following examples use a device with
+20 Cube and 40 Vector cores.
 
-```text
-budget = ceil(physical_core_count * NPU_COMPUTE_LIMIT / 100)
-```
-
-Every valid percentage is rounded upward; no rounding-error threshold is applied. For a device with 20 Cube and 40 Vector cores:
+For [coordinated full-card allocations](spatial-policy.md#planning-a-full-card),
+set `NPU_COMPUTE_LIMIT` to the chosen `groups:N` value for each process.
 
 | Setting | Cube budget | Vector budget |
 | --- | ---: | ---: |
-| `1` | 1 | 1 |
+| `1` | 1 | 2 |
 | `10` | 2 | 4 |
 | `30` | 6 | 12 |
-| `31` | 7 | 13 |
+| `31` | 7 | 14 |
 | `33` | 7 | 14 |
 | `60` | 12 | 24 |
 | `100` | 20 | 40 |
@@ -104,6 +104,6 @@ LD_PRELOAD=/opt/hami/libvnpu.so python3 your_model.py
 
 The paths are examples: the global path must resolve to the same shared file for workloads that coordinate, while the local file must be shared only by this group's participating processes. The registry filename does not select the application's device. See [configuration](configuration.md) for defaults, units, logging, and migration from older variable names.
 
-Use `NPU_SCHED_POLICY=dynamic`, `fixed`, or `overdraft` to select another policy. For a three-workload comparison, use three separate local SHM groups and set their compute values to `33/33/33` or `10/30/60`. For Dynamic and Overdraft these are relative shares; for Fixed they are individual run/rest targets; for Spatial they produce independently rounded per-process core budgets.
+Use `NPU_SCHED_POLICY=dynamic`, `fixed`, or `overdraft` to select another policy. For a three-workload comparison, use three separate local SHM groups and set their compute values to `33/33/33` or `10/30/60`. Dynamic and Overdraft use these values as relative shares. Fixed uses them as individual run/rest targets. For a coordinated spatial allocation, plan the full card with shares such as `33/33/34` or `10/30/60`.
 
 Configuration is read during process/manager initialization, not watched for live changes. To change policies, percentages, or shared-memory layouts, stop all processes sharing the local SHM file, deploy matching library versions and settings, and restart them using a fresh local SHM file. Do not mix old and new processes or remove an active SHM file. Keep the shared global registry in place while other coordinated workloads use it; an upgrade changing its layout requires a coordinated stop of all its users.

@@ -194,7 +194,7 @@ fn run_configured(physical_device_id: Option<u32>) {
 fn bind_local_configuration(local: &LocalContainerShmem, config: &ManagerConfig) -> bool {
     let policy = config.sched_policy.shared_id();
     let memory_bytes = config.memory_limit_mb * 1024 * 1024;
-    let compute_limit = u64::from(config.compute_limit);
+    let compute_limit = config.shared_compute_limit();
     let existing_policy = local.policy_id.load(Ordering::Acquire);
     if existing_policy != 0 {
         return existing_policy == policy
@@ -330,6 +330,7 @@ mod tests {
             local_shm_path: String::new(),
             physical_device_id: Some(0),
             compute_limit: 25,
+            spatial_groups: None,
             memory_limit_mb: 42,
             sched_policy: SchedPolicy::Fixed,
             overdraft: crate::config::OverdraftConfig {

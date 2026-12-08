@@ -90,9 +90,11 @@ python3 your_model.py
 文件名中的卡号表示物理设备协调范围；业务仍选择容器内的逻辑设备，通常为 `0`。
 包括默认空分策略在内，manager 配置仍要求设置 `NPU_GLOBAL_SHM_PATH`。
 
-该配置设置共享的 10 GiB HBM 配额。`spatial` 为每个进程设置
-`ceil(物理核心数 × 30 / 100)` 的预算：在 20 Cube / 40 Vector 的设备上为
-6 Cube / 12 Vector。这些预算不代表独占的物理核心分区。
+该配置为每张卡设置共享的 10 GiB HBM 配额。`spatial` 按设备原有的 Cube 与
+Vector 核数比例分组，并将每个进程的预算向上取整到整组。20 Cube / 40 Vector
+设备上，30% 对应 6 Cube / 12 Vector。32 Cube / 64 Vector 设备上，20% 对应
+7 Cube / 14 Vector。CANN 在进程间共享物理核心。
+同卡进程可通过[精确核组数](docs/spatial-policy.md#planning-a-full-card)分配整卡预算。
 
 同一本地共享组的进程必须使用相同的策略、资源配置、库版本、本地文件和 PID
 命名空间；独立记账组必须使用不同的本地文件。SHM 文件由库创建，不要预先创建空的

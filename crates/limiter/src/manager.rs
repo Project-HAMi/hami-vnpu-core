@@ -126,6 +126,10 @@ impl ContainerManager {
 
         // default value
         let compute_limit = f64::from(config.compute_limit);
+        let compute_description = config.spatial_groups.map_or_else(
+            || format!("{compute_limit}%"),
+            |groups| format!("{groups} core groups"),
+        );
         let memory_limit = config.memory_limit_mb;
         local.overdraft_pool.close();
         local.overdraft_limit.store(
@@ -144,10 +148,10 @@ impl ContainerManager {
             .store(config.overdraft.poll_interval_us, Ordering::Relaxed);
 
         info!(
-            "[Manager] Global compute slot: {:?} (PID: {}). Compute limit: {}%, Memory limit: {} MB, Policy: {}",
+            "[Manager] Global compute slot: {:?} (PID: {}). Compute limit: {}, Memory limit: {} MB, Policy: {}",
             idx,
             pid,
-            compute_limit,
+            compute_description,
             memory_limit,
             sched_policy.as_str()
         );
@@ -173,7 +177,7 @@ impl ContainerManager {
         // must preserve the live process ledger and its compatibility metric.
         local
             .compute_limit
-            .store(compute_limit as u64, Ordering::Relaxed);
+            .store(config.shared_compute_limit(), Ordering::Relaxed);
         local
             .manager_global_idx
             .store(idx.map_or(-1, |idx| idx as i32), Ordering::Release);

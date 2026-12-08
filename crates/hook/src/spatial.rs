@@ -8,10 +8,11 @@
 use std::cell::Cell;
 use std::collections::HashMap;
 use std::ffi::{CStr, c_void};
+use std::num::NonZeroU32;
 use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::{Mutex, MutexGuard};
 
-use limiter::config::{ManagerConfig, SchedPolicy};
+use limiter::config::{ENV_COMPUTE_LIMIT, ManagerConfig, SchedPolicy};
 
 const MAX_DEVICES: i32 = 256;
 const CUBE: i32 = 0;
@@ -24,8 +25,14 @@ struct Budget {
     applied: bool,
 }
 
+#[derive(Clone, Copy)]
+enum Request {
+    Percent(u32),
+    Groups(NonZeroU32),
+}
+
 struct Policy {
-    percent: Option<u32>,
+    request: Option<Request>,
     devices: Mutex<HashMap<i32, Budget>>,
 }
 
@@ -46,25 +53,24 @@ pub(crate) fn fatal(reason: &str) -> ! {
 fn policy() -> &'static Policy {
     let pid = std::process::id();
     let policy = POLICY.get_or_init(pid, || {
-        // Other policies must not require any of the optional resource APIs.
         let spatial = limiter::config::vnpu_configuration_requested()
             && SchedPolicy::from_env().unwrap_or_else(|error| fatal(&error))
                 == SchedPolicy::Spatial;
-        let percent = if spatial {
+        let request = if spatial {
             let cfg = ManagerConfig::from_env().unwrap_or_else(|error| fatal(&error));
-            if cfg.sched_policy != SchedPolicy::Spatial {
-                fatal("inconsistent spatial policy");
-            }
-            Some(cfg.compute_limit)
+            Some(
+                cfg.spatial_groups
+                    .map_or(Request::Percent(cfg.compute_limit), Request::Groups),
+            )
         } else {
             None
         };
         Policy {
-            percent,
+            request,
             devices: Mutex::new(HashMap::new()),
         }
     });
-    if policy.percent.is_some() {
+    if policy.request.is_some() {
         let owner = DEVICE_PROCESS.load(Ordering::Acquire);
         if owner != 0 && owner != pid {
             fatal(
@@ -76,7 +82,7 @@ fn policy() -> &'static Policy {
 }
 
 pub fn enabled() -> bool {
-    policy().percent.is_some()
+    policy().request.is_some()
 }
 
 pub(crate) fn internal() -> bool {
@@ -148,15 +154,27 @@ fn current_device() -> i32 {
     device
 }
 
-fn allocation(physical: u32, percent: u32) -> u32 {
-    if physical == 0 {
+fn allocation([cube, vector]: [u32; 2], request: Request) -> [u32; 2] {
+    if cube == 0 || vector == 0 {
         fatal("initial physical resource count is zero");
     }
-    let target = u64::from(physical) * u64::from(percent);
-    target.div_ceil(100) as u32
+    let (mut group_count, mut remainder) = (cube, vector);
+    while remainder != 0 {
+        (group_count, remainder) = (remainder, group_count % remainder);
+    }
+    let limit = match request {
+        Request::Percent(percent) => {
+            (u64::from(group_count) * u64::from(percent)).div_ceil(100) as u32
+        }
+        Request::Groups(groups) if groups.get() <= group_count => groups.get(),
+        Request::Groups(groups) => fatal(&format!(
+            "{ENV_COMPUTE_LIMIT}=groups:{groups} exceeds {group_count} available spatial core groups"
+        )),
+    };
+    [cube / group_count * limit, vector / group_count * limit]
 }
 
-fn apply(map: &mut HashMap<i32, Budget>, device: i32, percent: u32) {
+fn apply(map: &mut HashMap<i32, Budget>, device: i32, request: Request) {
     if !(0..MAX_DEVICES).contains(&device) {
         fatal("device ID is out of range");
     }
@@ -174,10 +192,7 @@ fn apply(map: &mut HashMap<i32, Budget>, device: i32, percent: u32) {
                 fatal("cannot obtain initial device resource count");
             }
         }
-        budget.limit = [
-            allocation(physical[0], percent),
-            allocation(physical[1], percent),
-        ];
+        budget.limit = allocation(physical, request);
         budget.physical = Some(physical);
     }
     for resource in CUBE..=VECTOR {
@@ -192,8 +207,12 @@ fn apply(map: &mut HashMap<i32, Budget>, device: i32, percent: u32) {
     }
     budget.applied = true;
     let physical = budget.physical.unwrap();
+    let (request_key, value, rounding) = match request {
+        Request::Percent(percent) => ("requested", percent, "ceil"),
+        Request::Groups(groups) => ("requested_groups", groups.get(), "exact"),
+    };
     eprintln!(
-        "[hami-vnpu-core spatial] pid={} device={device} requested={percent} cube={}/{} vector={}/{} rounding=ceil cooperative=1",
+        "[hami-vnpu-core spatial] pid={} device={device} {request_key}={value} cube={}/{} vector={}/{} rounding={rounding} cooperative=1",
         std::process::id(),
         budget.limit[0],
         physical[0],
@@ -209,12 +228,12 @@ pub fn ensure_current_device() {
         return;
     }
     let policy = policy();
-    let Some(percent) = policy.percent else {
+    let Some(request) = policy.request else {
         return;
     };
     let _internal = InternalGuard::enter();
     let mut map = devices(policy);
-    apply(&mut map, current_device(), percent);
+    apply(&mut map, current_device(), request);
 }
 
 /// Apply the configured budget after an API creates a context for this device.
@@ -223,11 +242,11 @@ pub(crate) fn ensure_device(device: i32) {
         return;
     }
     let policy = policy();
-    let Some(percent) = policy.percent else {
+    let Some(request) = policy.request else {
         return;
     };
     let _internal = InternalGuard::enter();
-    apply(&mut devices(policy), device, percent);
+    apply(&mut devices(policy), device, request);
 }
 
 /// Runtime selection may create native internal streams before its context is
@@ -299,7 +318,7 @@ pub(crate) fn runtime_reset(device: i32, force: bool, operation: impl FnOnce() -
     drop(guard);
     if rc == 0 {
         let policy = policy();
-        if policy.percent.is_some()
+        if policy.request.is_some()
             && let Some(budget) = devices(policy).get_mut(&device)
         {
             budget.applied = false;
@@ -323,7 +342,7 @@ pub fn set_device(device: i32) -> i32 {
     mark_device_use();
     let rc = unsafe { real(device) };
     if rc == 0 {
-        apply(&mut map, device, policy.percent.unwrap());
+        apply(&mut map, device, policy.request.unwrap());
     }
     rc
 }
@@ -346,7 +365,7 @@ pub unsafe fn set_context(context: *mut c_void) -> i32 {
     mark_device_use();
     let rc = unsafe { real(context) };
     if rc == 0 {
-        apply(&mut map, current_device(), policy.percent.unwrap());
+        apply(&mut map, current_device(), policy.request.unwrap());
     }
     rc
 }
@@ -370,7 +389,7 @@ pub fn set_device_resource(device: i32, resource: i32, value: u32) -> i32 {
     let policy = policy();
     let _internal = InternalGuard::enter();
     let mut map = devices(policy);
-    apply(&mut map, device, policy.percent.unwrap());
+    apply(&mut map, device, policy.request.unwrap());
     let cap = map[&device].limit[resource as usize];
     let rc = unsafe { real(device, resource, value.min(cap)) };
     if rc == 0 {
@@ -391,11 +410,11 @@ pub fn reset_device_resources(device: i32) -> i32 {
     let policy = policy();
     let _internal = InternalGuard::enter();
     let mut map = devices(policy);
-    apply(&mut map, device, policy.percent.unwrap());
+    apply(&mut map, device, policy.request.unwrap());
     let rc = unsafe { real(device) };
     if rc == 0 {
         map.get_mut(&device).unwrap().applied = false;
-        apply(&mut map, device, policy.percent.unwrap());
+        apply(&mut map, device, policy.request.unwrap());
     }
     rc
 }
@@ -418,7 +437,7 @@ pub unsafe fn set_stream_resource(stream: *mut c_void, resource: i32, value: u32
     let _internal = InternalGuard::enter();
     let mut map = devices(policy);
     let device = stream_device(stream);
-    apply(&mut map, device, policy.percent.unwrap());
+    apply(&mut map, device, policy.request.unwrap());
     let cap = map[&device].limit[resource as usize];
     let rc = unsafe { real(stream, resource, value.min(cap)) };
     if rc == 0 {
@@ -444,7 +463,7 @@ pub unsafe fn reset_stream_resources(stream: *mut c_void) -> i32 {
     let _internal = InternalGuard::enter();
     let mut map = devices(policy);
     let device = stream_device(stream);
-    apply(&mut map, device, policy.percent.unwrap());
+    apply(&mut map, device, policy.request.unwrap());
     let rc = unsafe { real(stream) };
     if rc == 0 {
         let set: StreamSet = unsafe { symbol(c"aclrtSetStreamResLimit") };

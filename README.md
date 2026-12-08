@@ -106,9 +106,13 @@ still selects its container-local logical device, commonly `0`.
 `NPU_GLOBAL_SHM_PATH` remains required for manager configuration, including
 the default spatial policy.
 
-This sets a shared HBM quota of 10 GiB on each card and, for `spatial`, per-process core budgets
-of `ceil(physical cores × 30 / 100)`. On a 20-Cube/40-Vector device, that is 6 Cube
-and 12 Vector cores. These budgets do not reserve exclusive physical cores.
+This sets a shared HBM quota of 10 GiB on each card. For `spatial`, the library
+rounds each process's budget up in whole groups that preserve the device's
+original Cube-to-Vector ratio. On a 20-Cube/40-Vector device, 30% gives 6 Cube
+and 12 Vector cores. On a 32-Cube/64-Vector device, 20% gives 7 Cube and 14
+Vector cores. CANN shares the physical cores among processes.
+Use [exact group counts](docs/spatial-policy.md#planning-a-full-card) to divide
+the card's budget among colocated processes.
 
 Use the same policy, resource settings, library version, local file and PID
 namespace for all processes participating in one local group. Independent groups must

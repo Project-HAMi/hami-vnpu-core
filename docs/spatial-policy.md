@@ -1,27 +1,52 @@
 # Spatial compute policy: design and validation
 
-`NPU_SCHED_POLICY=spatial` selects cooperative CANN resource budgets. It uses the existing `NPU_COMPUTE_LIMIT` percentage and `NPU_MEMORY_LIMIT_MB` memory configuration. No configuration variables, dependencies, or SHM fields are added by this policy.
+`NPU_SCHED_POLICY=spatial` selects cooperative CANN resource budgets. Set `NPU_COMPUTE_LIMIT` to a percentage or to `groups:N` for an exact core group count. `NPU_MEMORY_LIMIT_MB` controls HBM separately.
 
 ## Resource model
 
-For each process and device, Cube and Vector budgets are calculated independently:
+For each process and device, `spatial` budgets whole groups of cores in the
+original Cube-to-Vector ratio. The greatest common divisor of the original core
+counts gives the number of groups. With percentage input, the library applies
+the requested percentage to that count and rounds up to a whole group.
 
 ```text
-target = physical_count * percent
-budget = ceil(target / 100)
+groups = gcd(physical_cube, physical_vector)
+budget_groups = ceil(groups * percent / 100)
+cube_budget = budget_groups * (physical_cube / groups)
+vector_budget = budget_groups * (physical_vector / groups)
 ```
 
-Every integer percentage in `1..=100` is accepted and rounded upward for each resource. There is no rounding-error threshold. On 20 Cube / 40 Vector hardware:
+Every integer percentage in `1..=100` is accepted. A positive percentage
+receives at least one group and 100% receives all groups. If the original counts
+are coprime, one group spans the whole device.
 
-| Requested percentage | Cube budget | Vector budget |
-| --- | ---: | ---: |
-| 1 | 1 | 1 |
-| 30 | 6 | 12 |
-| 31 | 7 | 13 |
-| 33 | 7 | 14 |
-| 60 | 12 | 24 |
+| Physical Cube / Vector | Requested percentage | Cube budget | Vector budget |
+| --- | ---: | ---: | ---: |
+| 20 / 40 | 1 | 1 | 2 |
+| 20 / 40 | 30 | 6 | 12 |
+| 20 / 40 | 31 | 7 | 14 |
+| 20 / 40 | 33 | 7 | 14 |
+| 20 / 40 | 60 | 12 | 24 |
+| 32 / 64 | 20 | 7 | 14 |
 
 Budgets do not reserve disjoint physical core IDs. Each process receives its own budget, including multiple processes sharing one Pod's local SHM. HBM accounting remains shared. There is no Pod-wide aggregate compute limiter or priority ordering. Three rounded 33% budgets sum to 21 Cube / 42 Vector on 20 / 40 hardware; CANN still shares the physical device.
+
+### Planning a full card
+
+Divide the physical card's core groups among all participating processes before
+launch. Give each process at least one group and keep the sum within the card's
+capacity. To divide a full card by percentage, round the ideal group counts down
+and assign the remaining groups by largest fractional remainder.
+
+For 32 Cube and 64 Vector cores, the 20%, 30%, and 50% shares use
+`NPU_COMPUTE_LIMIT=groups:6`, `NPU_COMPUTE_LIMIT=groups:10`, and
+`NPU_COMPUTE_LIMIT=groups:16`, respectively. Use distinct local shared memory
+files for independent groups. Identical cards with one rank per workload per
+card can use the same allocation on each card.
+
+The library validates each exact budget against the current device's group count
+and reads it back before operators initialize. Replan and restart affected
+processes when changing a running allocation.
 
 ## Initialization and lifecycle
 

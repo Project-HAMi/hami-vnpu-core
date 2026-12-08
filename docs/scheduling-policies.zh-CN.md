@@ -2,7 +2,7 @@
 
 [English](scheduling-policies.md) · [配置参考](configuration.zh-CN.md)
 
-通过 `NPU_SCHED_POLICY` 选择 `dynamic`、`fixed`、`overdraft` 或 `spatial`。四种策略都保留共享 HBM 计量，区别在于如何控制算力。`NPU_COMPUTE_LIMIT` 必须是 `1` 到 `100` 的整数，具体含义由策略决定。
+通过 `NPU_SCHED_POLICY` 选择 `dynamic`、`fixed`、`overdraft` 或 `spatial`。四种策略都保留共享 HBM 计量，并采用不同的算力控制方式。`NPU_COMPUTE_LIMIT` 接受 `1` 到 `100` 的整数，`spatial` 也接受 `groups:N`。
 
 core 库默认采用 `spatial`，`NPU_COMPUTE_LIMIT` 默认仍是 `1`。请按负载显式设置算力值，需要时分调度时显式选择相应策略。core 直接从每个参与控制的应用进程环境中读取这些设置。此前依赖 Dynamic 默认值的部署，升级时应显式设置 `NPU_SCHED_POLICY=dynamic` 以保留原有行为。所有策略的 manager 配置仍要求设置 `NPU_GLOBAL_SHM_PATH`。
 
@@ -43,20 +43,15 @@ core 库默认采用 `spatial`，`NPU_COMPUTE_LIMIT` 默认仍是 `1`。请按�
 
 ## `spatial`：协作式核数预算
 
-对于每个进程、每张设备，库分别计算 Cube 与 Vector 预算：
-
-```text
-预算 = ceil(物理核数 * NPU_COMPUTE_LIMIT / 100)
-```
-
-所有有效百分比都向上取整，不设置取整误差拒绝阈值。对于 20 Cube、40 Vector 的设备：
+库为每个进程在每张设备上按 `NPU_COMPUTE_LIMIT` 的数字百分比计算资源预算，并将核组数向上取整。整卡统一分配时，用[最大余数法规划核组](spatial-policy.md#planning-a-full-card)，再把 `NPU_COMPUTE_LIMIT` 设置为各进程的 `groups:N`。
+每组保持设备原有的 Cube 与 Vector 核数比例。下表以 20 Cube / 40 Vector 设备为例。
 
 | 配置值 | Cube 预算 | Vector 预算 |
 | --- | ---: | ---: |
-| `1` | 1 | 1 |
+| `1` | 1 | 2 |
 | `10` | 2 | 4 |
 | `30` | 6 | 12 |
-| `31` | 7 | 13 |
+| `31` | 7 | 14 |
 | `33` | 7 | 14 |
 | `60` | 12 | 24 |
 | `100` | 20 | 40 |
@@ -104,6 +99,6 @@ LD_PRELOAD=/opt/hami/libvnpu.so python3 your_model.py
 
 以上路径仅为示例：需要协调的负载，其全局路径必须指向同一份共享文件；本地文件只在本组的参与进程之间共享。注册表文件名不会选择应用使用的设备。默认值、单位、日志和旧变量迁移方式参见 [配置参考](configuration.zh-CN.md)。
 
-改用 `NPU_SCHED_POLICY=dynamic`、`fixed` 或 `overdraft` 即可选择其他策略。比较三个负载时，分别使用三份本地 SHM，算力值可以设为 `33/33/33` 或 `10/30/60`。对于 Dynamic、Overdraft，它们是相对份额；对于 Fixed，它们是各自的运行/休息目标；对于 Spatial，它们生成独立向上取整的每进程核数预算。
+改用 `NPU_SCHED_POLICY=dynamic`、`fixed` 或 `overdraft` 即可选择其他策略。比较三个负载时，分别使用三份本地 SHM，算力值可以设为 `33/33/33` 或 `10/30/60`。Dynamic 和 Overdraft 将这些值用作相对份额。Fixed 将这些值用作各自的运行/休息目标。Spatial 统一分配时，可用 `33/33/34` 或 `10/30/60` 规划整卡核数。
 
 配置在进程/Manager 初始化时读取，不会实时监听变化。切换策略、百分比或共享内存布局时，应停止共享该本地 SHM 的全部进程，部署一致的库版本和配置，再使用新的本地 SHM 文件重启。不要混用新旧进程，也不要移除正在使用的 SHM 文件。其他协调负载仍使用全局注册表时，应保留该文件；如果升级修改了其布局，需要协调停止全部使用者。

@@ -1,4 +1,5 @@
 use std::io;
+use std::num::NonZeroU32;
 use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
 
@@ -8,7 +9,7 @@ pub const ENV_GLOBAL_SHM_PATH: &str = "NPU_GLOBAL_SHM_PATH";
 pub const ENV_LOCAL_SHM_PATH: &str = "NPU_LOCAL_SHM_PATH";
 /// Pod 显存上限，单位沿用 MB（1024 * 1024 字节）；0 表示不限。
 pub const ENV_MEMORY_LIMIT_MB: &str = "NPU_MEMORY_LIMIT_MB";
-/// 算力配置百分比，整数 1..=100；具体执行方式由调度策略决定。
+/// Compute percentage, or exact core groups for the spatial policy.
 pub const ENV_COMPUTE_LIMIT: &str = "NPU_COMPUTE_LIMIT";
 /// 调度策略：dynamic、fixed、overdraft 或 spatial。
 pub const ENV_SCHED_POLICY: &str = "NPU_SCHED_POLICY";
@@ -133,6 +134,7 @@ pub struct ManagerConfig {
     /// Physical NPU assigned to this independent accounting/scheduling domain.
     pub physical_device_id: Option<u32>,
     pub compute_limit: u32,
+    pub spatial_groups: Option<NonZeroU32>,
     pub memory_limit_mb: u64,
     pub sched_policy: SchedPolicy,
     pub overdraft: OverdraftConfig,
@@ -201,29 +203,55 @@ impl ManagerConfig {
                 "{ENV_MEMORY_LIMIT_MB} is too large to convert to bytes"
             ));
         }
-        let compute_limit = match get(ENV_COMPUTE_LIMIT)? {
-            Some(value) => value
-                .trim()
-                .parse::<u32>()
-                .ok()
-                .filter(|value| (1..=100).contains(value))
-                .ok_or_else(|| format!("{ENV_COMPUTE_LIMIT} must be an integer in [1,100]"))?,
-            None => DEFAULT_COMPUTE_LIMIT,
-        };
         let sched_policy = match get(ENV_SCHED_POLICY)? {
             None => DEFAULT_SCHED_POLICY,
             Some(value) => value.parse::<SchedPolicy>()?,
         };
-        let overdraft = OVERDRAFT_DEFAULTS;
+        let limit = get(ENV_COMPUTE_LIMIT)?;
+        let (compute_limit, groups) = match limit.as_deref().map(str::trim) {
+            Some(value) => match value.strip_prefix("groups:") {
+                Some(_) if sched_policy != SchedPolicy::Spatial => {
+                    return Err(format!(
+                        "{ENV_COMPUTE_LIMIT}=groups:N requires {ENV_SCHED_POLICY}=spatial"
+                    ));
+                }
+                Some(value) => {
+                    let groups = value.parse::<NonZeroU32>().map_err(|_| {
+                        format!("{ENV_COMPUTE_LIMIT}=groups:N requires a positive integer N")
+                    })?;
+                    (DEFAULT_COMPUTE_LIMIT, Some(groups))
+                }
+                None => {
+                    let percent = value
+                        .parse::<u32>()
+                        .ok()
+                        .filter(|value| (1..=100).contains(value))
+                        .ok_or_else(|| {
+                            format!("{ENV_COMPUTE_LIMIT} must be an integer in [1,100]")
+                        })?;
+                    (percent, None)
+                }
+            },
+            None => (DEFAULT_COMPUTE_LIMIT, None),
+        };
         Ok(Self {
             global_shm_path,
             local_shm_path,
             physical_device_id: None,
             compute_limit,
+            spatial_groups: groups,
             memory_limit_mb,
             sched_policy,
-            overdraft,
+            overdraft: OVERDRAFT_DEFAULTS,
         })
+    }
+
+    /// The high word distinguishes exact groups from numeric percentages in local SHM.
+    pub(crate) fn shared_compute_limit(&self) -> u64 {
+        self.spatial_groups
+            .map_or(u64::from(self.compute_limit), |groups| {
+                (1_u64 << 32) | u64::from(groups.get())
+            })
     }
 }
 

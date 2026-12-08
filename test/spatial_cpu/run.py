@@ -78,21 +78,21 @@ def main():
             results.append(dict(name=name, passed=True, returncode=run.returncode))
             print("PASS " + name, flush=True)
 
-        for percent, cube, vector in [("1", 1, 1), ("2", 1, 1), ("5", 1, 2),
-                                       ("6", 2, 3), ("10", 2, 4), ("12", 3, 5),
-                                       ("22", 5, 9), ("30", 6, 12), ("31", 7, 13),
-                                       ("32", 7, 13), ("33", 7, 14), ("35", 7, 14),
-                                       ("60", 12, 24), ("66", 14, 27), ("95", 19, 38),
-                                       ("96", 20, 39), ("99", 20, 40), ("100", 20, 40)]:
+        for percent, cube, vector in [("1", 1, 2), ("2", 1, 2), ("5", 1, 2),
+                                       ("6", 2, 4), ("10", 2, 4), ("12", 3, 6),
+                                       ("22", 5, 10), ("30", 6, 12), ("31", 7, 14),
+                                       ("32", 7, 14), ("33", 7, 14), ("35", 7, 14),
+                                       ("60", 12, 24), ("66", 14, 28), ("95", 19, 38),
+                                       ("96", 20, 40), ("99", 20, 40), ("100", 20, 40)]:
             budget = f"{cube} {vector}"
             case("ceil-" + percent, percent=percent, mode="basic",
                  expected=[budget] * 3 + [f"stream={vector}"] + [budget] * 2)
         for percent in ["", "0", "101", "-1", "10x"]:
             case("refuse-" + (percent or "empty"), percent=percent, code=78)
-        case("default-one-percent-ceil", percent=None, expected=["1 1"])
+        case("default-one-percent-ceil", percent=None, expected=["1 2"])
         case("default-policy-applies-spatial", policy=None, mode="basic",
              expected=["7 14"] * 3 + ["stream=14"] + ["7 14"] * 2)
-        case("default-policy-and-compute", policy=None, percent=None, expected=["1 1"])
+        case("default-policy-and-compute", policy=None, percent=None, expected=["1 2"])
         case("default-policy-missing-global-path", policy=None,
              settings={"NPU_GLOBAL_SHM_PATH": None}, code=78, error="NPU_GLOBAL_SHM_PATH")
         for name, settings in [
@@ -103,8 +103,8 @@ def main():
                 ("zero-cube-count", {"FAKE_CUBE": "0"}),
                 ("zero-vector-count", {"FAKE_VECTOR": "0"})]:
             case(name, settings=settings, code=78)
-        case("independent-vector-ceil", percent="31",
-             settings={"FAKE_CUBE": "40", "FAKE_VECTOR": "20"}, expected=["13 7"])
+        case("paired-vector-ceil", percent="31",
+             settings={"FAKE_CUBE": "40", "FAKE_VECTOR": "20"}, expected=["14 7"])
         case("maximum-count-arithmetic", percent="100", settings={"FAKE_CUBE": "4294967295", "FAKE_VECTOR": "4294967295"},
              expected=["4294967295 4294967295"])
         for backend, symbol in [("missing-get", "aclrtGetDeviceResLimit"),
@@ -160,19 +160,19 @@ def main():
              settings={"FAKE_FAIL_STREAM_SET": "1"}, code=2)
         case("stream-current-device-failure", mode="stream-set", settings={"FAKE_FAIL_CURRENT": "1"}, code=78)
         case("two-device-bases", mode="multi-device", settings={"FAKE_CUBE1": "40", "FAKE_VECTOR1": "80"},
-             expected=["7 14", "14 27", "7 14", "14 27"])
+             expected=["7 14", "14 28", "7 14", "14 28"])
         case("tracked-cross-device-streams", mode="multi-stream",
              settings={"FAKE_CUBE1": "40", "FAKE_VECTOR1": "80"},
-             expected=["stream=7/14", "stream=14/27"])
+             expected=["stream=7/14", "stream=14/28"])
         for object_type in ["stream", "context"]:
             case(object_type + "-destroy-completion-does-not-forget-reused-handle",
                  mode=object_type + "-destroy-reuse-race",
                  settings={"FAKE_CUBE1": "40", "FAKE_VECTOR1": "80",
                            "FAKE_" + object_type.upper() + "_DESTROY_RACE": "1"},
-                 expected=["stream=14/27"])
+                 expected=["stream=14/28"])
         for mode in ["acl-stream-v2", "runtime-stream-config"]:
             case(mode + "-tracked", mode=mode, settings={"FAKE_CUBE1": "40", "FAKE_VECTOR1": "80"},
-                 expected=["stream=14/27"])
+                 expected=["stream=14/28"])
         for variant in ["basic", "ex", "without-tsd", "force"]:
             case("runtime-reset-" + variant + "-removes-stream-owner", mode="runtime-reset-" + variant,
                  code=78, error="untracked stream")
@@ -182,13 +182,13 @@ def main():
         case("unknown-cross-device-stream-refused", mode="unknown-stream", code=78,
              error="untracked stream")
         case("multi-device-default-stream", mode="multi-default-stream",
-             settings={"FAKE_CUBE1": "40", "FAKE_VECTOR1": "80"}, expected=["stream=14/27"])
+             settings={"FAKE_CUBE1": "40", "FAKE_VECTOR1": "80"}, expected=["stream=14/28"])
         case("create-context-only-initialization", mode="create-context-only",
-             settings={"FAKE_CUBE1": "40", "FAKE_VECTOR1": "80"}, expected=["14 27"])
+             settings={"FAKE_CUBE1": "40", "FAKE_VECTOR1": "80"}, expected=["14 28"])
         case("create-native-error-preserved", mode="create-error", settings={"FAKE_FAIL_CREATE": "1"}, expected=["7 14"])
         for api in ["acl", "runtime"]:
             case(api + "-stream-handle-reused-on-another-card", mode="lifecycle-" + api + "-reuse",
-                 settings={"FAKE_CUBE1": "40", "FAKE_VECTOR1": "80"}, expected=["stream=14/27"])
+                 settings={"FAKE_CUBE1": "40", "FAKE_VECTOR1": "80"}, expected=["stream=14/28"])
             case(api + "-destroyed-stream-owner-removed", mode="lifecycle-" + api + "-destroy",
                  code=78, error="untracked stream")
             case(api + "-destroyed-context-streams-removed", mode="lifecycle-" + api + "-context-destroy",
@@ -205,7 +205,7 @@ def main():
                  expected=["stream=20/14"] if action == "set" else ["stream=7/14"])
         case("concurrent-repeat-no-rescaling", mode="concurrent", expected=["7 14"])
         case("concurrent-distinct-card-stream-lifecycles", mode="concurrent-multi-device",
-             settings={"FAKE_CUBE1": "40", "FAKE_VECTOR1": "80"}, expected=["7 14", "14 27"])
+             settings={"FAKE_CUBE1": "40", "FAKE_VECTOR1": "80"}, expected=["7 14", "14 28"])
         case("fork-before-initialization", mode="fork-before", expected=["7 14", "child=0", "7 14"])
         case("fork-after-initialization-refused", mode="fork-after", expected=["child=78"])
         case("fork-inherited-lock-not-touched", mode="fork-locked", settings={"FAKE_SLOW_GET": "1"}, expected=["child=78"])
@@ -217,7 +217,7 @@ def main():
              settings={"FAKE_STOP_RUNTIME": "1"})
         case("direct-runtime-device-switch", mode="direct-runtime-switch", code=97,
              settings={"FAKE_STOP_RUNTIME": "1", "FAKE_CUBE1": "40", "FAKE_VECTOR1": "80",
-                       "FAKE_EXPECT_CUBE": "14", "FAKE_EXPECT_VECTOR": "27"})
+                       "FAKE_EXPECT_CUBE": "14", "FAKE_EXPECT_VECTOR": "28"})
     print(json.dumps(dict(status="passed", library=str(library), cases=len(results),
                          no_npu=True, results=results), indent=2))
 
