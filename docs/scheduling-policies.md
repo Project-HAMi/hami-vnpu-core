@@ -48,8 +48,8 @@ number of core groups and rounds up to a whole group. Each group preserves the
 device's original Cube-to-Vector ratio. The following examples use a device with
 20 Cube and 40 Vector cores.
 
-For coordinated full-card allocations, use the [core group planner](spatial-policy.md#planning-a-full-card)
-and set `NPU_COMPUTE_LIMIT` to the resulting `groups:N` value for each process.
+For [coordinated full-card allocations](spatial-policy.md#planning-a-full-card),
+set `NPU_COMPUTE_LIMIT` to the chosen `groups:N` value for each process.
 
 | Setting | Cube budget | Vector budget |
 | --- | ---: | ---: |

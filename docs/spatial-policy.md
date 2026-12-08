@@ -33,28 +33,20 @@ Budgets do not reserve disjoint physical core IDs. Each process receives its own
 
 ### Planning a full card
 
-Pass the physical Cube and Vector counts and the intended share for every
-participating process on a card to the [planner](../scripts/spatial-plan.py).
+Divide the physical card's core groups among all participating processes before
+launch. Give each process at least one group and keep the sum within the card's
+capacity. To divide a full card by percentage, round the ideal group counts down
+and assign the remaining groups by largest fractional remainder.
 
-```bash
-python3 scripts/spatial-plan.py --cube 32 --vector 64 first=20 second=30 third=50
-```
+For 32 Cube and 64 Vector cores, the 20%, 30%, and 50% shares use
+`NPU_COMPUTE_LIMIT=groups:6`, `NPU_COMPUTE_LIMIT=groups:10`, and
+`NPU_COMPUTE_LIMIT=groups:16`, respectively. Use distinct local shared memory
+files for independent groups. Identical cards with one rank per workload per
+card can use the same allocation on each card.
 
-The percentages must add up to 100. The planner rounds the ideal group counts
-down, then awards remaining groups in descending order of fractional remainder.
-Ties use the instance name. Every instance receives at least one group when the
-device has enough groups. The output contains exact group and core budgets for
-each instance. This example assigns 6, 10, and 16 groups, totaling 32 Cube and
-64 Vector cores.
-
-Use each instance's `compute_limit` result as its `NPU_COMPUTE_LIMIT` value. The
-three processes use `groups:6`, `groups:10`, and `groups:16`. On identical cards
-configured with one rank per workload per
-card, reuse the same plan on each card. Include every device-using process in
-the planned capacity. The launcher owns the complete plan and applies it at
-process startup. The library validates each exact budget against the current
-device's group count and reads it back before operators initialize. Replan and
-restart affected processes when changing a running plan.
+The library validates each exact budget against the current device's group count
+and reads it back before operators initialize. Replan and restart affected
+processes when changing a running allocation.
 
 ## Initialization and lifecycle
 

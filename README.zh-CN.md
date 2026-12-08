@@ -94,7 +94,7 @@ python3 your_model.py
 Vector 核数比例分组，并将每个进程的预算向上取整到整组。20 Cube / 40 Vector
 设备上，30% 对应 6 Cube / 12 Vector。32 Cube / 64 Vector 设备上，20% 对应
 7 Cube / 14 Vector。CANN 在进程间共享物理核心。
-同卡进程统一分配时，使用[整卡规划工具](docs/spatial-policy.md#planning-a-full-card)生成精确核组数。
+同卡进程可通过[精确核组数](docs/spatial-policy.md#planning-a-full-card)分配整卡预算。
 
 同一本地共享组的进程必须使用相同的策略、资源配置、库版本、本地文件和 PID
 命名空间；独立记账组必须使用不同的本地文件。SHM 文件由库创建，不要预先创建空的

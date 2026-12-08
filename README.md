@@ -111,8 +111,8 @@ rounds each process's budget up in whole groups that preserve the device's
 original Cube-to-Vector ratio. On a 20-Cube/40-Vector device, 30% gives 6 Cube
 and 12 Vector cores. On a 32-Cube/64-Vector device, 20% gives 7 Cube and 14
 Vector cores. CANN shares the physical cores among processes.
-Use the [full-card planner](docs/spatial-policy.md#planning-a-full-card) to give
-colocated processes exact group counts that fill the card's budget.
+Use [exact group counts](docs/spatial-policy.md#planning-a-full-card) to divide
+the card's budget among colocated processes.
 
 Use the same policy, resource settings, library version, local file and PID
 namespace for all processes participating in one local group. Independent groups must
