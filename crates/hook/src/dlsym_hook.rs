@@ -143,5 +143,13 @@ pub unsafe extern "C" fn dlsym(handle: *mut c_void, symbol: *const libc::c_char)
         return native;
     }
 
+    // The wrapper cannot see this handle: `passthrough!` resolves the symbol on
+    // its own, so a caller that selected a different backend than the globally
+    // resolved one would have its allocation dispatched to the wrong library.
+    // Hand those callers their own symbol and keep accounting inactive for it.
+    if dynamic::sdk_symbol(name) != Some(native) {
+        return native;
+    }
+
     address
 }
