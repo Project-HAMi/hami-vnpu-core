@@ -194,12 +194,13 @@ macro_rules! passthrough {
     };
 }
 
+mod dlsym_hook;
 mod hook;
 mod host_args;
-mod memory;
-mod memory_acl;
-mod memory_extra;
-mod memory_physical;
+pub(crate) mod memory;
+pub(crate) mod memory_acl;
+pub(crate) mod memory_extra;
+pub(crate) mod memory_physical;
 mod ownership;
 mod process;
 pub mod spatial;
