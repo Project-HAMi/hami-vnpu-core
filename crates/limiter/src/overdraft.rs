@@ -208,6 +208,37 @@ impl Default for OverdraftPool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn idle_gate_preserves_batch_and_allowance_properties() {
+        // Check a range of capacities and every state transition without
+        // relying on device hardware or wall-clock scheduling.
+        for limit in 1..=64 {
+            let pool = OverdraftPool::new();
+            let round = pool.begin_round().unwrap();
+            assert!(pool.open_idle(round));
+            let state = AtomicU32::new(0);
+            let batch = AtomicU64::new(7);
+            let configured = AtomicU32::new(limit);
+            for state_value in [1, 2, u32::MAX] {
+                state.store(state_value, Ordering::Release);
+                let before = pool.snapshot();
+                assert!(!pool.try_acquire_idle(&state, &batch, 0, &configured, true));
+                assert_eq!(pool.snapshot(), before);
+            }
+            state.store(0, Ordering::Release);
+            assert!(!pool.try_acquire_idle(&state, &batch, 0, &configured, false));
+            assert!(pool.try_acquire_idle(&state, &batch, 0, &configured, true));
+            for _ in 1..limit {
+                assert!(pool.try_acquire_idle(&state, &batch, 0, &configured, false));
+            }
+            assert!(!pool.try_acquire_idle(&state, &batch, 0, &configured, false));
+            let stale = pool.snapshot();
+            pool.close();
+            assert!(!pool.try_acquire(stale, limit, true));
+            assert!(!pool.try_acquire_idle(&state, &batch, 0, &configured, true));
+        }
+    }
     use std::sync::{Arc, Barrier};
     use std::thread;
 
