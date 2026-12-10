@@ -89,6 +89,7 @@ int main(int argc, char **argv) {
 }
 C
 cat > "$fixture/probe.c" <<'C'
+#define _GNU_SOURCE
 #include <dlfcn.h>
 #include <stdint.h>
 #include <stdlib.h>
@@ -274,6 +275,7 @@ done
 # Use the actual interceptor and helper after chdir both before manager startup
 # and between successful periodic queries. No test-only helper-path export.
 cat > "$fixture/chdir-probe.c" <<'C'
+#define _GNU_SOURCE
 #include <dlfcn.h>
 #include <stdint.h>
 #include <stdio.h>
