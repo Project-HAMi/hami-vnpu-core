@@ -481,3 +481,34 @@ pub unsafe fn reset_stream_resources(stream: *mut c_void) -> i32 {
     }
     rc
 }
+
+#[cfg(test)]
+mod allocation_properties {
+    use super::{Request, allocation};
+    use std::num::NonZeroU32;
+
+    #[test]
+    fn group_allocations_preserve_ratio_and_round_up_monotonically() {
+        for cube in 1..=64u32 {
+            for vector in 1..=64u32 {
+                let mut previous = [0, 0];
+                for percent in 1..=100 {
+                    let limits = allocation([cube, vector], Request::Percent(percent));
+                    assert!(limits[0] >= previous[0] && limits[1] >= previous[1]);
+                    assert!(limits[0] > 0 && limits[0] <= cube);
+                    assert!(limits[1] > 0 && limits[1] <= vector);
+                    assert_eq!(
+                        u64::from(limits[0]) * u64::from(vector),
+                        u64::from(limits[1]) * u64::from(cube)
+                    );
+                    assert!(u64::from(limits[0]) * 100 >= u64::from(cube) * u64::from(percent));
+                    previous = limits;
+                }
+                assert_eq!(previous, [cube, vector]);
+                assert!(
+                    allocation([cube, vector], Request::Groups(NonZeroU32::new(1).unwrap()))[0] > 0
+                );
+            }
+        }
+    }
+}
