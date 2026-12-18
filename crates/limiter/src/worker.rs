@@ -125,6 +125,18 @@ struct InnerLock {
     measurement: Measurement,
 }
 
+impl InnerLock {
+    fn can_track_stream(&self, stream: StreamIdentity) -> bool {
+        let asynchronous = self
+            .streams
+            .iter()
+            .filter(|s| s.stream != StreamIdentity::SYNCHRONOUS);
+        self.streams.len() < MAX_MEASURED_STREAMS
+            || stream == StreamIdentity::SYNCHRONOUS
+            || asynchronous.count() < MAX_MEASURED_STREAMS
+    }
+}
+
 #[derive(Debug)]
 struct DispatchStream {
     stream: StreamIdentity,
@@ -138,6 +150,9 @@ pub struct StreamIdentity {
 }
 
 impl StreamIdentity {
+    /// Reserve an invalid context for synchronous calls with no caller stream.
+    pub const SYNCHRONOUS: Self = Self::new(0, u64::MAX);
+
     pub const fn new(handle: u64, generation: u64) -> Self {
         Self { handle, generation }
     }
@@ -181,6 +196,12 @@ struct PendingMeasurement {
     retry_query_at: Option<Instant>,
 }
 
+enum LaunchOutcome {
+    Submitted,
+    Failed,
+    Canceled,
+}
+
 #[derive(Default)]
 #[must_use = "complete the ticket after the native launch returns"]
 pub struct LaunchTicket {
@@ -190,10 +211,19 @@ pub struct LaunchTicket {
 
 impl LaunchTicket {
     pub fn complete(mut self, success: bool) {
-        self.finish(success);
+        self.finish(if success {
+            LaunchOutcome::Submitted
+        } else {
+            LaunchOutcome::Failed
+        });
     }
 
-    fn finish(&mut self, success: bool) {
+    /// Cancel only when no native launch was attempted.
+    pub fn cancel(mut self) {
+        self.finish(LaunchOutcome::Canceled);
+    }
+
+    fn finish(&mut self, outcome: LaunchOutcome) {
         let Some((timing, outstanding)) = self.submission.take() else {
             return;
         };
@@ -203,12 +233,20 @@ impl LaunchTicket {
             && lock.current_batch_id == batch.number
             && lock.generation == batch.generation
         {
-            if let Some(stream) = stream.filter(|_| success) {
-                lock.streams[stream]
+            match (outcome, stream) {
+                (LaunchOutcome::Canceled, _) => {
+                    lock.admitted_tokens.fetch_sub(1, Ordering::Relaxed);
+                    let shared = timing.shmem;
+                    if shared.manager_generation.load(Ordering::Acquire) == batch.generation
+                        && shared.state.load(Ordering::Acquire) == STATE_RUNNING
+                    {
+                        shared.tokens_remaining.cancel(batch.number);
+                    }
+                }
+                (LaunchOutcome::Submitted, Some(stream)) => lock.streams[stream]
                     .submitted
-                    .store(true, Ordering::Relaxed);
-            } else {
-                lock.uncertain.store(true, Ordering::Relaxed);
+                    .store(true, Ordering::Relaxed),
+                _ => lock.uncertain.store(true, Ordering::Relaxed),
             }
             lock.in_flight.fetch_sub(1, Ordering::AcqRel);
         }
@@ -218,7 +256,7 @@ impl LaunchTicket {
 
 impl Drop for LaunchTicket {
     fn drop(&mut self) {
-        self.finish(false);
+        self.finish(LaunchOutcome::Failed);
     }
 }
 
@@ -474,6 +512,7 @@ pub struct SchedulerClient {
 
 #[derive(Debug)]
 struct ContextTiming {
+    shmem: &'static LocalContainerShmem,
     my_slot_idx: usize,
     lock: RwLock<InnerLock>,
     retired: AtomicBool,
@@ -646,6 +685,7 @@ impl SchedulerClient {
                 let my_slot_idx =
                     Self::register_worker_slot(self.inner.shmem, std::process::id() as i32);
                 Arc::new(ContextTiming {
+                    shmem: self.inner.shmem,
                     my_slot_idx,
                     lock: RwLock::new(InnerLock::default()),
                     retired: AtomicBool::new(false),
@@ -724,7 +764,7 @@ impl SchedulerClient {
         start: bool,
         operation: impl FnOnce() -> i32,
     ) -> i32 {
-        if self.inner.is_stub || !self.inner.sched_policy.is_time_sliced() {
+        if !self.is_time_sliced() {
             return operation();
         }
         let stream = stream();
@@ -927,37 +967,72 @@ impl SchedulerClient {
         self.wait_for_stream_token(|| user_stream.into())
     }
 
+    pub fn is_time_sliced(&self) -> bool {
+        !self.inner.is_stub && self.inner.sched_policy.is_time_sliced()
+    }
+
     pub fn wait_for_stream_token(&self, stream: impl FnOnce() -> StreamIdentity) -> LaunchTicket {
-        if self.inner.is_stub || !self.inner.sched_policy.is_time_sliced() {
-            return LaunchTicket::default();
+        self.wait_for_admission(stream, None)
+            .expect("unbounded admission cannot time out")
+    }
+
+    pub fn wait_for_sync_token(&self, deadline: Option<Instant>) -> Option<LaunchTicket> {
+        self.wait_for_admission(|| StreamIdentity::SYNCHRONOUS, deadline)
+    }
+
+    fn wait_for_admission(
+        &self,
+        stream: impl FnOnce() -> StreamIdentity,
+        deadline: Option<Instant>,
+    ) -> Option<LaunchTicket> {
+        if !self.is_time_sliced() {
+            return Some(LaunchTicket::default());
         }
         let user_stream = stream();
+        let read_updates = || {
+            (user_stream != StreamIdentity::SYNCHRONOUS)
+                .then(|| self.inner.graph_updates.read().unwrap())
+        };
         let update_active = |updates: &HashMap<StreamIdentity, GraphUpdate>| {
             updates
                 .get(&user_stream)
                 .is_some_and(|update| update.active)
         };
-        if update_active(&self.inner.graph_updates.read().unwrap()) {
-            return LaunchTicket::default();
+        if read_updates().as_deref().is_some_and(update_active) {
+            return Some(LaunchTicket::default());
         }
 
         let timing = self.context_timing(Self::current_context());
         let wait_start = {
-            let updates = self.inner.graph_updates.read().unwrap();
-            if update_active(&updates) {
-                return LaunchTicket::default();
+            let updates = read_updates();
+            if updates.as_deref().is_some_and(update_active) {
+                return Some(LaunchTicket::default());
+            }
+            if deadline.is_some_and(|end| Instant::now() >= end) {
+                return None;
             }
             if let Some(ticket) = self.try_context_stream_token(&timing, user_stream) {
-                return ticket;
+                return Some(ticket);
             }
             Instant::now()
         };
 
         let shared = self.inner.shmem;
+        let wait = |state, interval_us: u64| {
+            let us = deadline.map_or(interval_us, |end| {
+                interval_us.min(end.saturating_duration_since(Instant::now()).as_micros() as u64)
+            });
+            if us > 0 {
+                futex::wait_timeout(&shared.state, state, us);
+            }
+        };
         let mut next_lease_check = wait_start + Duration::from_micros(LEASE_POLL_US);
         let mut lease_lost_at = None;
         loop {
             let now = Instant::now();
+            if deadline.is_some_and(|end| now >= end) {
+                return None;
+            }
             if now >= next_lease_check {
                 next_lease_check = now + Duration::from_micros(LEASE_POLL_US);
                 if self.admission_manager_is_live() {
@@ -972,14 +1047,25 @@ impl SchedulerClient {
                     unsafe { libc::_exit(78) }
                 }
             }
-            let mut lock = timing.lock.write().unwrap();
+            let mut lock = if let Some(end) = deadline {
+                let Ok(guard) = timing.lock.try_write() else {
+                    wait(shared.state.load(Ordering::Acquire), ACTIVE_PHASE_POLL_US);
+                    continue;
+                };
+                if Instant::now() >= end {
+                    return None;
+                }
+                guard
+            } else {
+                timing.lock.write().unwrap()
+            };
             assert!(
                 !timing.retired.load(Ordering::Acquire),
                 "submission uses a destroyed context"
             );
-            let updates = self.inner.graph_updates.read().unwrap();
-            if update_active(&updates) {
-                return LaunchTicket::default();
+            let updates = read_updates();
+            if updates.as_deref().is_some_and(update_active) {
+                return Some(LaunchTicket::default());
             }
             let state = shared.state.load(Ordering::Acquire);
             let batch = self.batch_id();
@@ -998,7 +1084,7 @@ impl SchedulerClient {
                         .streams
                         .iter()
                         .position(|known| known.stream == user_stream);
-                    if stream.is_none() && lock.streams.len() < MAX_MEASURED_STREAMS {
+                    if stream.is_none() && lock.can_track_stream(user_stream) {
                         stream = Some(lock.streams.len());
                         lock.streams.push(DispatchStream {
                             stream: user_stream,
@@ -1006,22 +1092,23 @@ impl SchedulerClient {
                         });
                     }
                     lock.outstanding_by_stream.entry(user_stream).or_default();
-                    return Self::launch_ticket(&timing, &lock, user_stream, Some((batch, stream)));
+                    return Some(Self::launch_ticket(
+                        &timing,
+                        &lock,
+                        user_stream,
+                        Some((batch, stream)),
+                    ));
                 }
                 STATE_RUNNING => {
                     drop(updates);
                     drop(lock);
-                    futex::wait_timeout(&shared.state, STATE_RUNNING, ACTIVE_PHASE_POLL_US);
+                    wait(STATE_RUNNING, ACTIVE_PHASE_POLL_US);
                 }
                 STATE_MEASURING => {
                     drop(updates);
                     drop(lock);
                     if shared.state.load(Ordering::Acquire) == STATE_MEASURING {
-                        futex::wait_timeout(
-                            &shared.state,
-                            STATE_MEASURING,
-                            GRAPH_UPDATE_RECHECK_US,
-                        );
+                        wait(STATE_MEASURING, GRAPH_UPDATE_RECHECK_US);
                     }
                 }
                 _ => {
@@ -1030,7 +1117,7 @@ impl SchedulerClient {
                         >= shared.overdraft_timeout_us.load(Ordering::Relaxed) as u128;
                     if limit > 0 && self.try_idle_overdraft(timed_out) {
                         lock.outstanding_by_stream.entry(user_stream).or_default();
-                        return Self::launch_ticket(&timing, &lock, user_stream, None);
+                        return Some(Self::launch_ticket(&timing, &lock, user_stream, None));
                     }
                     drop(updates);
                     drop(lock);
@@ -1043,7 +1130,7 @@ impl SchedulerClient {
                         } else {
                             GRAPH_UPDATE_RECHECK_US
                         };
-                        futex::wait_timeout(&shared.state, STATE_IDLE, interval_us);
+                        wait(STATE_IDLE, interval_us);
                     }
                 }
             }
@@ -1071,7 +1158,8 @@ impl SchedulerClient {
         shared.measurement_started_us[timing.my_slot_idx].store(0, Ordering::Relaxed);
         shared.active_workers.fetch_add(1, Ordering::Release);
 
-        if !lock.outstanding_by_stream.contains_key(&stream)
+        if stream != StreamIdentity::SYNCHRONOUS
+            && !lock.outstanding_by_stream.contains_key(&stream)
             && matches!(lock.measurement, Measurement::Available)
         {
             let mut event = timing.start_event.load(Ordering::Relaxed);
@@ -1247,12 +1335,15 @@ impl SchedulerClient {
                 .into_iter()
                 .collect(),
             timed_tail: None,
-            can_report: false,
+            can_report: streams.is_empty(),
             retry_query_at: None,
         };
         if !streams.is_empty() && self.is_measuring(batch) {
             let mut tails = timing.tail_events.lock().unwrap();
-            let recorded = streams.iter().enumerate().all(|(index, &stream)| {
+            let asynchronous = streams
+                .iter()
+                .filter(|&&s| s != StreamIdentity::SYNCHRONOUS);
+            let recorded = asynchronous.enumerate().all(|(index, &stream)| {
                 if index == tails.len() {
                     let mut event = 0;
                     if check_rts!(unsafe { create_measurement_event(&mut event) }) != 0

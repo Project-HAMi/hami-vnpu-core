@@ -19,6 +19,8 @@ extern int fake_end_task_update(void *);
 
 static _Thread_local int mode, depth;
 static _Thread_local int graph_delegation, replay_error;
+static _Thread_local int32_t sync_timeout;
+int32_t fake_sync_timeout(void) { return sync_timeout; }
 void fake_mode(int value) { mode = value; }
 void fake_graph_mode(int delegate, int error) {
     graph_delegation = delegate;
@@ -29,6 +31,12 @@ int aclmdlRICaptureTaskUpdateBegin(void *stream, void *group) {
 }
 int aclmdlRICaptureTaskUpdateEnd(void *stream) {
     return graph_delegation ? rtsStreamEndTaskUpdate(stream) : fake_end_task_update(stream);
+}
+int aclmdlRIExecute(void *model, int32_t timeout) {
+    assert(model == (void *)0x5432);
+    sync_timeout = timeout;
+    if (graph_delegation) assert(!rtModelExecute((uintptr_t)model, 0, 0));
+    return replay_error;
 }
 int aclmdlRIExecuteAsync(void *model, void *stream) {
     assert(model == (void *)0x5432 && stream == (void *)0x5678);

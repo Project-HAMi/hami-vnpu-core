@@ -33,6 +33,11 @@ static void *parallel(void *arg) {
 static void *blocked(void *arg) {
     (void)arg; atomic_store(&started, 1); call(); atomic_store(&completed, 1); return NULL;
 }
+static void *resume_batch(void *arg) {
+    usleep(100000);
+    atomic_store((_Atomic uint32_t *)arg, 1);
+    return NULL;
+}
 static void refresh_heartbeat(unsigned char *shm) {
     struct timespec now;
     assert(!clock_gettime(CLOCK_MONOTONIC, &now));
@@ -117,11 +122,14 @@ int main(int argc, char **argv) {
     update_errors(0, 0);
     int (*acl_update_begin)(void *, void *) = dlsym(RTLD_DEFAULT, "aclmdlRICaptureTaskUpdateBegin");
     int (*acl_update_end)(void *) = dlsym(RTLD_DEFAULT, "aclmdlRICaptureTaskUpdateEnd");
+    int (*acl_replay_sync)(void *, int32_t) = dlsym(RTLD_DEFAULT, "aclmdlRIExecute");
     int (*acl_replay)(void *, void *) = dlsym(RTLD_DEFAULT, "aclmdlRIExecuteAsync");
     void (*graph_mode)(int, int) = dlsym(acl, "fake_graph_mode");
-    assert(acl_update_begin && acl_update_end && acl_replay && graph_mode);
+    int32_t (*sync_timeout)(void) = dlsym(acl, "fake_sync_timeout");
+    assert(acl_update_begin && acl_update_end && acl_replay_sync && acl_replay && graph_mode && sync_timeout);
     assert((void *)acl_update_begin != dlsym(acl, "aclmdlRICaptureTaskUpdateBegin"));
     assert((void *)acl_update_end != dlsym(acl, "aclmdlRICaptureTaskUpdateEnd"));
+    assert((void *)acl_replay_sync != dlsym(acl, "aclmdlRIExecute"));
     assert((void *)acl_replay != dlsym(acl, "aclmdlRIExecuteAsync"));
     for (int delegation = 0; delegation <= 1; ++delegation) {
         graph_mode(delegation, 0);
@@ -131,12 +139,29 @@ int main(int argc, char **argv) {
         assert(!legacy(0, 0, 0, 0, 0, 0x5678, 0));
         assert(atomic_load(tokens) == before);
         assert(!acl_update_end((void *)0x5678));
-        assert(!acl_replay((void *)0x5432, (void *)0x5678));
+        assert(!acl_replay_sync((void *)0x5432, -1));
+        assert(sync_timeout() == -1);
         assert(atomic_load(tokens) == before - 1);
-        graph_mode(delegation, -61);
-        assert(acl_replay((void *)0x5432, (void *)0x5678) == -61);
+        assert(!acl_replay((void *)0x5432, (void *)0x5678));
         assert(atomic_load(tokens) == before - 2);
+        graph_mode(delegation, -61);
+        assert(acl_replay_sync((void *)0x5432, 1234) == -61);
+        assert(sync_timeout() > 0 && sync_timeout() <= 1234);
+        assert(atomic_load(tokens) == before - 3);
+        assert(acl_replay((void *)0x5432, (void *)0x5678) == -61);
+        assert(atomic_load(tokens) == before - 4);
     }
+    before = atomic_load(tokens);
+    int32_t previous = sync_timeout();
+    _Atomic uint32_t *state = (_Atomic uint32_t *)(shm + 24);
+    atomic_store(state, 0);
+    assert(acl_replay_sync((void *)0x5432, 10) == 107019);
+    assert(sync_timeout() == previous && atomic_load(tokens) == before);
+    pthread_t resume;
+    assert(!pthread_create(&resume, NULL, resume_batch, state));
+    assert(acl_replay_sync((void *)0x5432, 1000) == -61);
+    assert(!pthread_join(resume, NULL));
+    assert(sync_timeout() > 0 && sync_timeout() < 1000 && atomic_load(tokens) == before - 1);
     for (int delegation = 0; delegation <= 2; ++delegation) {
         mode(delegation); uint64_t before = atomic_load(tokens); call(); call();
         assert(atomic_load(tokens) == before - 2);

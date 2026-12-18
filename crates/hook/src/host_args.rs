@@ -4,8 +4,11 @@ use std::cell::Cell;
 use std::ffi::c_void;
 use std::sync::atomic::AtomicPtr;
 use std::thread::LocalKey;
+use std::time::{Duration, Instant};
 
 use limiter::externed_api::RT_ERROR_NONE;
+
+const ACL_ERROR_RT_WAIT_TIMEOUT: i32 = 107019;
 
 thread_local! {
     // A fork child checks its PID before reusing the enclosing native scope.
@@ -63,6 +66,34 @@ pub(crate) fn submit_acl_launch(
     if let Some(ticket) = ticket {
         ticket.complete(result == 0);
     }
+    result
+}
+
+/// A positive CANN timeout covers both admission and synchronous execution.
+pub(crate) fn submit_sync_model(timeout: i32, submit: impl FnOnce(i32) -> i32) -> i32 {
+    let scope = NativeScope::enter(&ACL_LAUNCH_PID);
+    if !scope.outermost {
+        return submit(timeout);
+    }
+    let deadline = (timeout > 0).then(|| Instant::now() + Duration::from_millis(timeout as u64));
+    let client = crate::npu_limiter();
+    if !client.is_time_sliced() {
+        return submit(timeout);
+    }
+    let Some(ticket) = client.wait_for_sync_token(deadline) else {
+        return ACL_ERROR_RT_WAIT_TIMEOUT;
+    };
+    let remaining = deadline.map_or(timeout, |end| {
+        end.saturating_duration_since(Instant::now())
+            .as_nanos()
+            .div_ceil(1_000_000) as i32
+    });
+    if deadline.is_some() && remaining == 0 {
+        ticket.cancel();
+        return ACL_ERROR_RT_WAIT_TIMEOUT;
+    }
+    let result = submit(remaining);
+    ticket.complete(result == 0);
     result
 }
 

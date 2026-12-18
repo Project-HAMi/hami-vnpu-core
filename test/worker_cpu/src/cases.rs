@@ -151,6 +151,7 @@ fn client(tokens: u64, active: bool) -> SchedulerClient {
         owner_pid: std::process::id(),
         shmem, my_proc_idx: 0, physical_id: 0,
         contexts: Mutex::new(HashMap::from([(DEFAULT_CONTEXT, Arc::new(ContextTiming {
+            shmem,
             my_slot_idx: 0,
             lock: RwLock::new(InnerLock {
                 batch_active: active,
@@ -622,6 +623,119 @@ fn unchanged_idle_state_really_blocks_in_linux_futex_until_woken() {
     assert!(calls().iter().any(|call| matches!(call, Call::Record(11, 6))));
 }
 
+
+#[test]
+fn synchronous_expiry_after_reservation_cancels_only_undispatched_work() {
+    use crate::token_observer as observed;
+    let mut c = client(1, false);
+    Arc::get_mut(&mut c.inner).unwrap().sched_policy = SchedPolicy::Fixed;
+    assert!(crate::CLIENT.set(c.clone()).is_ok());
+    observed::BARRIERS.set((Barrier::new(2), Barrier::new(2))).unwrap();
+    observed::AFTER_CAS.store(true, Ordering::Release);
+    observed::PAUSE.store(true, Ordering::Release);
+    let launch = thread::spawn(|| crate::host_args::submit_sync_model(10, |_| panic!("late dispatch")));
+    let (reached, resume) = observed::BARRIERS.get().unwrap();
+    reached.wait();
+    assert_eq!(remaining(&c), 0);
+    thread::sleep(Duration::from_millis(20));
+    resume.wait();
+    assert_eq!(launch.join().unwrap(), 107019);
+    assert_eq!(remaining(&c), 1);
+    let ctx = timing(&c);
+    let lock = ctx.lock.read().unwrap();
+    assert_eq!(lock.admitted_tokens.load(Ordering::Acquire), 0);
+    assert_eq!(lock.in_flight.load(Ordering::Acquire), 0);
+    assert!(!lock.uncertain.load(Ordering::Acquire));
+    drop(lock);
+    assert_eq!(crate::host_args::submit_sync_model(1000, |_| -61), -61);
+    assert_eq!(remaining(&c), 0);
+    assert!(ctx.lock.read().unwrap().uncertain.load(Ordering::Acquire));
+}
+
+#[test]
+fn canceled_sync_ticket_preserves_reports_and_stays_in_its_batch() {
+    let mut c = client(2, false);
+    Arc::get_mut(&mut c.inner).unwrap().sched_policy = SchedPolicy::Fixed;
+    let shared = c.inner.shmem;
+    c.wait_for_sync_token(None).unwrap().cancel();
+    assert_eq!(remaining(&c), 2);
+    close_batch(&c);
+    wait_until(|| shared.reported_count.load(Ordering::Acquire) == 1);
+    assert_eq!(shared.admitted_tokens[0].load(Ordering::Acquire), 0);
+    start_batch(&c, 43, 2);
+    submit(&c, 6);
+    c.wait_for_sync_token(None).unwrap().cancel();
+    close_batch(&c);
+    wait_until(|| shared.reported_count.load(Ordering::Acquire) == 1);
+    assert_eq!(shared.admitted_tokens[0].load(Ordering::Acquire), 1);
+    assert_eq!(shared.reports[0].duration_us.load(Ordering::Acquire), 2500);
+    start_batch(&c, 44, 2);
+    let stale = c.wait_for_sync_token(None).unwrap();
+    start_batch(&c, 45, 1);
+    stale.cancel();
+    assert_eq!(remaining(&c), 1);
+}
+
+#[test]
+fn synchronous_replay_deadline_prevents_late_debits() {
+    let c = client(2, false);
+    c.wait_for_sync_token(None).unwrap().complete(true);
+    assert!(c.wait_for_sync_token(Some(Instant::now())).is_none());
+    assert_eq!(remaining(&c), 1);
+    let ctx = timing(&c);
+    let guard = ctx.lock.write().unwrap();
+    let deadline = Instant::now() + Duration::from_millis(5);
+    assert!(c.wait_for_sync_token(Some(deadline)).is_none());
+    drop(guard);
+    assert_eq!(remaining(&c), 1);
+    let updates = c.inner.graph_updates.write().unwrap();
+    let deadline = Instant::now() + Duration::from_secs(1);
+    c.wait_for_sync_token(Some(deadline)).unwrap().complete(true);
+    drop(updates);
+    assert_eq!(remaining(&c), 0);
+    for state in [STATE_RUNNING, STATE_MEASURING, STATE_IDLE] {
+        c.inner.shmem.state.store(state, Ordering::Release);
+        let deadline = Instant::now() + Duration::from_millis(2);
+        assert!(c.wait_for_sync_token(Some(deadline)).is_none());
+        assert!(Instant::now() >= deadline);
+    }
+}
+
+#[test]
+fn synchronous_replay_is_independent_of_default_stream_updates_and_timing() {
+    let c = client(1, false);
+    assert_eq!(c.graph_task_update(|| 0.into(), true, || 0), 0);
+    let ticket = c.wait_for_stream_token(|| StreamIdentity::SYNCHRONOUS);
+    assert_eq!(remaining(&c), 0);
+    assert_eq!(c.graph_task_update(|| 0.into(), false, || 0), 0);
+    close_batch(&c);
+    ticket.complete(true);
+    wait_until(|| c.inner.shmem.reported_count.load(Ordering::Acquire) == 1);
+    assert_eq!(c.inner.shmem.reports[0].duration_us.load(Ordering::Acquire), 0);
+    assert!(!calls().iter().any(|call| matches!(call, Call::Record(..))));
+}
+
+#[test]
+fn synchronous_replay_preserves_async_tails_in_a_mixed_batch() {
+    let streams: Vec<_> = (1..=MAX_MEASURED_STREAMS as u64).collect();
+    for sync_first in [true, false] {
+        let c = client(streams.len() as u64 + 1, false);
+        let sync = || c.wait_for_stream_token(|| StreamIdentity::SYNCHRONOUS).complete(true);
+        if sync_first { sync(); }
+        for &stream in &streams { submit(&c, stream); }
+        if !sync_first { sync(); }
+        assert_eq!(remaining(&c), 0);
+        clear_calls();
+        close_batch(&c);
+        wait_until(|| c.inner.shmem.reported_count.load(Ordering::Acquire) == 1);
+        assert_eq!(c.inner.shmem.reports[0].duration_us.load(Ordering::Acquire), 0);
+        let tails: Vec<_> = calls().into_iter().filter_map(|call| match call {
+            Call::Record(_, stream) => Some(stream),
+            _ => None,
+        }).collect();
+        assert_eq!(tails, streams);
+    }
+}
 
 #[test]
 fn default_stream_reports_after_its_context_tail_completes() {
