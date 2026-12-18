@@ -3,6 +3,137 @@ use std::sync::atomic::{AtomicBool, AtomicU64};
 use std::sync::{Barrier, mpsc};
 use crate::{Call, calls, clear_calls};
 
+#[test]
+#[ignore = "manual CPU microbenchmark; excludes native runtime submission"]
+fn benchmark_same_stream_admission() {
+    let iterations = 100_000u64;
+    let c = client(iterations, true);
+    let start = Instant::now();
+    for _ in 0..iterations {
+        c.wait_for_token(6).complete(true);
+    }
+    let elapsed = start.elapsed();
+    assert_eq!(remaining(&c), 0);
+    println!("iterations={iterations} elapsed_ns={} ns_per_admission={:.2}",
+             elapsed.as_nanos(), elapsed.as_nanos() as f64 / iterations as f64);
+    let counter = AtomicU64::new(iterations);
+    let start = Instant::now();
+    for _ in 0..iterations {
+        std::hint::black_box(counter.fetch_sub(1, Ordering::AcqRel));
+    }
+    println!("atomic_fetch_sub_ns_per_op={:.2}", start.elapsed().as_nanos() as f64 / iterations as f64);
+    let start = Instant::now();
+    for _ in 0..iterations {
+        std::hint::black_box(monotonic_time_us());
+    }
+    println!("monotonic_clock_ns_per_op={:.2}", start.elapsed().as_nanos() as f64 / iterations as f64);
+    let direct = client(iterations, true);
+    let start = Instant::now();
+    for _ in 0..iterations {
+        assert!(direct.try_consume_one_token(42));
+    }
+    println!("ticket_debit_ns_per_op={:.2}", start.elapsed().as_nanos() as f64 / iterations as f64);
+}
+
+#[test]
+#[ignore = "manual CPU contention benchmark; excludes native runtime submission"]
+fn benchmark_same_stream_contended() {
+    const THREADS: usize = 8;
+    const PER_THREAD: u64 = 10_000;
+    let c = client(PER_THREAD * THREADS as u64, true);
+    let barrier = Arc::new(Barrier::new(THREADS + 1));
+    let threads: Vec<_> = (0..THREADS).map(|_| {
+        let c = c.clone();
+        let barrier = barrier.clone();
+        thread::spawn(move || {
+            barrier.wait();
+            for _ in 0..PER_THREAD {
+                c.wait_for_token(6).complete(true);
+            }
+        })
+    }).collect();
+    let start = Instant::now();
+    barrier.wait();
+    for thread in threads { thread.join().unwrap(); }
+    let elapsed = start.elapsed();
+    let count = PER_THREAD * THREADS as u64;
+    assert_eq!(remaining(&c), 0);
+    println!("threads={THREADS} iterations={count} elapsed_ns={} ns_per_admission={:.2}",
+             elapsed.as_nanos(), elapsed.as_nanos() as f64 / count as f64);
+}
+
+#[test]
+fn ticket_completion_orders_preserve_outstanding_accounting() {
+    for a in 0..4 {
+        for b in 0..4 {
+            for c in 0..4 {
+                for d in 0..4 {
+                    let order = [a, b, c, d];
+                    if (0..4).any(|i| (i + 1..4).any(|j| order[i] == order[j])) {
+                        continue;
+                    }
+                    let client = client(4, true);
+                    let timing = timing(&client);
+                    let mut tickets: Vec<_> = (0..4)
+                        .map(|_| Some(client.wait_for_token(6)))
+                        .collect();
+                    for (done, index) in order.into_iter().enumerate() {
+                        tickets[index].take().unwrap().complete(true);
+                        let state = timing.lock.read().unwrap();
+                        let expected = 3 - done as u64;
+                        assert_eq!(state.in_flight.load(Ordering::Acquire), expected, "order {order:?}");
+                        assert_eq!(state.outstanding_by_stream[&StreamIdentity::new(6, 0)].load(Ordering::Acquire), expected, "order {order:?}");
+                        assert_eq!(state.admitted_tokens.load(Ordering::Acquire), 4);
+                    }
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn quota_ledger_matches_alloc_free_and_failure_sequences() {
+    const LIMIT: u64 = 20;
+    for sequence in 0..4u32.pow(6) {
+        let c = client(1, false);
+        let shared = c.inner.shmem;
+        shared.memory_limit.store(LIMIT, Ordering::Release);
+        shared.procs[0].pid.store(std::process::id() as i32, Ordering::Release);
+        shared.procs[0].is_active.store(1, Ordering::Release);
+        let mut live = Vec::<u64>::new();
+        let mut actions = sequence;
+        for step in 0..6 {
+            match actions % 4 {
+                0 | 1 => {
+                    let native_success = actions % 4 == 0;
+                    let expected = live.len() as u64 * 7;
+                    let result = c.check_memory_quota(7);
+                    if expected + 7 <= LIMIT {
+                        assert_eq!(result, RT_ERROR_NONE, "sequence {sequence}");
+                        let handle = 1 + step;
+                        c.post_alloc_hbm(handle, 7, if native_success { RT_ERROR_NONE } else { RT_ERROR_MEMORY_ALLOCATION });
+                        if native_success { live.push(handle); }
+                    } else {
+                        assert_eq!(result, RT_ERROR_MEMORY_ALLOCATION, "sequence {sequence}");
+                    }
+                }
+                2 => {
+                    if let Some(handle) = live.pop() {
+                        c.claim_hbm_free(handle, AllocationKind::Virtual).unwrap().finish(RT_ERROR_NONE);
+                    }
+                }
+                _ => {
+                    assert_eq!(c.check_memory_quota(LIMIT + 1), RT_ERROR_MEMORY_ALLOCATION);
+                }
+            }
+            actions /= 4;
+            let expected = live.len() as u64 * 7;
+            assert_eq!(shared.procs[0].hbm_used[0].load(Ordering::Acquire), expected, "sequence {sequence}, step {step}");
+            assert_eq!(ledger_total(shared), Some(expected), "sequence {sequence}, step {step}");
+        }
+    }
+}
+
 fn client(tokens: u64, active: bool) -> SchedulerClient {
     let shmem = Box::leak(Box::new(unsafe { std::mem::zeroed::<LocalContainerShmem>() }));
     shmem.state.store(STATE_RUNNING, Ordering::Release);
@@ -26,7 +157,7 @@ fn client(tokens: u64, active: bool) -> SchedulerClient {
                 current_batch_id: if active { 42 } else { 0 },
                 generation: 1,
                 outstanding_by_stream: if active {
-                    HashMap::from([(StreamIdentity::new(6, 0), AtomicU64::new(0))])
+                    HashMap::from([(StreamIdentity::new(6, 0), Arc::new(AtomicU64::new(0)))])
                 } else {
                     HashMap::new()
                 },
