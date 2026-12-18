@@ -72,7 +72,7 @@ impl NormalTokens {
         if batch == 0 || batch > Self::MAX_BATCH || tokens > Self::MAX_TOKENS {
             return false;
         }
-        let mut current = self.snapshot();
+        let mut current = self.0.load(Ordering::Acquire);
         loop {
             if batch <= (current & !Self::CLOSED) >> 21 {
                 return false;
@@ -113,7 +113,7 @@ impl NormalTokens {
     }
 
     pub fn snapshot(&self) -> u64 {
-        self.0.load(Ordering::Acquire)
+        self.0.load(Ordering::Acquire) & !Self::CLOSED
     }
 
     pub fn try_acquire(&self, snapshot: u64, batch: u64) -> bool {
@@ -308,6 +308,60 @@ mod normal_token_tests {
         assert!(pool.open(43, 2));
         assert!(!pool.cancel(42));
         assert_eq!(pool.remaining(), 2);
+    }
+
+    #[test]
+    fn normal_tokens_match_reference_across_operation_sequences() {
+        // Enumerate state transitions including close, newer batches and a
+        // delayed worker attempting to spend its previously read snapshot.
+        const ACTIONS: u32 = 6;
+        const DEPTH: u32 = 7;
+        for sequence in 0..ACTIONS.pow(DEPTH) {
+            let pool = NormalTokens(AtomicU64::new(0));
+            let (mut batch, mut balance) = (0u64, 0u64);
+            let (mut saved, mut saved_batch) = (0u64, 0u64);
+            let mut actions = sequence;
+            for _ in 0..DEPTH {
+                let action = actions % ACTIONS;
+                actions /= ACTIONS;
+                match action {
+                    0 | 1 => {
+                        let next = batch + 1;
+                        let tokens = u64::from(action);
+                        assert!(pool.open(next, tokens), "sequence {sequence}");
+                        batch = next;
+                        balance = tokens;
+                    }
+                    2 => {
+                        assert_eq!(pool.close(), balance, "sequence {sequence}");
+                        balance = 0;
+                    }
+                    3 => {
+                        saved = pool.snapshot();
+                        saved_batch = batch;
+                    }
+                    4 => {
+                        let expected = saved_batch != 0
+                            && saved_batch == batch
+                            && saved & NormalTokens::MAX_TOKENS == balance
+                            && balance != 0;
+                        assert_eq!(
+                            pool.try_acquire(saved, saved_batch),
+                            expected,
+                            "sequence {sequence}"
+                        );
+                        if expected {
+                            balance -= 1;
+                        }
+                    }
+                    _ => {
+                        assert!(!pool.open(batch, 1), "sequence {sequence}");
+                    }
+                }
+                assert_eq!(pool.remaining(), balance, "sequence {sequence}");
+                assert_eq!(pool.snapshot() >> 21, batch, "sequence {sequence}");
+            }
+        }
     }
 
     #[test]

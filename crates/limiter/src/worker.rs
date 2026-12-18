@@ -118,7 +118,7 @@ struct InnerLock {
     admitted_tokens: AtomicU64,
     in_flight: AtomicU64,
     // Keep unresolved submissions until they return, even after batch rollover.
-    outstanding_by_stream: HashMap<StreamIdentity, AtomicU64>,
+    outstanding_by_stream: HashMap<StreamIdentity, Arc<AtomicU64>>,
     streams: Vec<DispatchStream>,
     uncertain: AtomicBool,
     measurement_attempted: bool,
@@ -205,7 +205,7 @@ enum LaunchOutcome {
 #[derive(Default)]
 #[must_use = "complete the ticket after the native launch returns"]
 pub struct LaunchTicket {
-    submission: Option<(Arc<ContextTiming>, StreamIdentity)>,
+    submission: Option<(Arc<ContextTiming>, Arc<AtomicU64>)>,
     dispatch: Option<(BatchId, Option<usize>)>,
 }
 
@@ -224,7 +224,7 @@ impl LaunchTicket {
     }
 
     fn finish(&mut self, outcome: LaunchOutcome) {
-        let Some((timing, identity)) = self.submission.take() else {
+        let Some((timing, outstanding)) = self.submission.take() else {
             return;
         };
         let lock = timing.lock.read().unwrap();
@@ -250,7 +250,7 @@ impl LaunchTicket {
             }
             lock.in_flight.fetch_sub(1, Ordering::AcqRel);
         }
-        lock.outstanding_by_stream[&identity].fetch_sub(1, Ordering::Relaxed);
+        outstanding.fetch_sub(1, Ordering::Relaxed);
     }
 }
 
@@ -955,9 +955,10 @@ impl SchedulerClient {
             lock.admitted_tokens.fetch_add(1, Ordering::Relaxed);
             lock.in_flight.fetch_add(1, Ordering::Relaxed);
         }
-        lock.outstanding_by_stream[&identity].fetch_add(1, Ordering::Relaxed);
+        let outstanding = lock.outstanding_by_stream[&identity].clone();
+        outstanding.fetch_add(1, Ordering::Relaxed);
         LaunchTicket {
-            submission: Some((timing.clone(), identity)),
+            submission: Some((timing.clone(), outstanding)),
             dispatch,
         }
     }
@@ -1150,7 +1151,7 @@ impl SchedulerClient {
         lock.admitted_tokens.store(0, Ordering::Relaxed);
         lock.in_flight.store(0, Ordering::Relaxed);
         lock.outstanding_by_stream
-            .retain(|_, count| *count.get_mut() != 0);
+            .retain(|_, count| count.load(Ordering::Relaxed) != 0);
         lock.streams.clear();
         lock.uncertain.store(false, Ordering::Relaxed);
         lock.measurement_attempted = false;
