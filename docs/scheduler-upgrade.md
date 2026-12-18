@@ -50,10 +50,11 @@ sharing the global registry must use the same Linux time namespace. Processes
 sharing a local file must also use the same PID namespace and the same global
 registry. Global and local sizes are 2848 and 6768 bytes, respectively. The device
 plugin's offsets and the local `initialized` values (0/1) remain compatible. The normal
-ticket word at local offset 40 now stores the balance in its low 21 bits and the
-batch ID in its upper 43 bits. Diagnostic readers must decode that word; old
-workers must not share these files. Batch tags are never reused: after the maximum
-43-bit batch ID, admission stays closed until a coordinated fresh-state restart.
+ticket word at local offset 40 stores the balance in bits 0–20, the batch ID in
+bits 21–62 and the closed flag in bit 63. This flag lets a canceled submission
+return the last token without reopening a closed batch. Use matching worker and
+manager versions within each local domain. After the maximum 42-bit batch ID,
+admission stays closed until a coordinated fresh-state restart.
 The 32 per-worker measurement-entry timestamps remain at offset 6256.
 A 32-entry admitted-launch count array starts at offset 6512. Workers publish
 these counts with their completed reports. Timing averages exclude debited

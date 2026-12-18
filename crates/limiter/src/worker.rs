@@ -196,6 +196,12 @@ struct PendingMeasurement {
     retry_query_at: Option<Instant>,
 }
 
+enum LaunchOutcome {
+    Submitted,
+    Failed,
+    Canceled,
+}
+
 #[derive(Default)]
 #[must_use = "complete the ticket after the native launch returns"]
 pub struct LaunchTicket {
@@ -205,10 +211,19 @@ pub struct LaunchTicket {
 
 impl LaunchTicket {
     pub fn complete(mut self, success: bool) {
-        self.finish(success);
+        self.finish(if success {
+            LaunchOutcome::Submitted
+        } else {
+            LaunchOutcome::Failed
+        });
     }
 
-    fn finish(&mut self, success: bool) {
+    /// Cancel only when no native launch was attempted.
+    pub fn cancel(mut self) {
+        self.finish(LaunchOutcome::Canceled);
+    }
+
+    fn finish(&mut self, outcome: LaunchOutcome) {
         let Some((timing, identity)) = self.submission.take() else {
             return;
         };
@@ -218,12 +233,20 @@ impl LaunchTicket {
             && lock.current_batch_id == batch.number
             && lock.generation == batch.generation
         {
-            if let Some(stream) = stream.filter(|_| success) {
-                lock.streams[stream]
+            match (outcome, stream) {
+                (LaunchOutcome::Canceled, _) => {
+                    lock.admitted_tokens.fetch_sub(1, Ordering::Relaxed);
+                    let shared = timing.shmem;
+                    if shared.manager_generation.load(Ordering::Acquire) == batch.generation
+                        && shared.state.load(Ordering::Acquire) == STATE_RUNNING
+                    {
+                        shared.tokens_remaining.cancel(batch.number);
+                    }
+                }
+                (LaunchOutcome::Submitted, Some(stream)) => lock.streams[stream]
                     .submitted
-                    .store(true, Ordering::Relaxed);
-            } else {
-                lock.uncertain.store(true, Ordering::Relaxed);
+                    .store(true, Ordering::Relaxed),
+                _ => lock.uncertain.store(true, Ordering::Relaxed),
             }
             lock.in_flight.fetch_sub(1, Ordering::AcqRel);
         }
@@ -233,7 +256,7 @@ impl LaunchTicket {
 
 impl Drop for LaunchTicket {
     fn drop(&mut self) {
-        self.finish(false);
+        self.finish(LaunchOutcome::Failed);
     }
 }
 
@@ -489,6 +512,7 @@ pub struct SchedulerClient {
 
 #[derive(Debug)]
 struct ContextTiming {
+    shmem: &'static LocalContainerShmem,
     my_slot_idx: usize,
     lock: RwLock<InnerLock>,
     retired: AtomicBool,
@@ -661,6 +685,7 @@ impl SchedulerClient {
                 let my_slot_idx =
                     Self::register_worker_slot(self.inner.shmem, std::process::id() as i32);
                 Arc::new(ContextTiming {
+                    shmem: self.inner.shmem,
                     my_slot_idx,
                     lock: RwLock::new(InnerLock::default()),
                     retired: AtomicBool::new(false),
@@ -1309,7 +1334,7 @@ impl SchedulerClient {
                 .into_iter()
                 .collect(),
             timed_tail: None,
-            can_report: false,
+            can_report: streams.is_empty(),
             retry_query_at: None,
         };
         if !streams.is_empty() && self.is_measuring(batch) {

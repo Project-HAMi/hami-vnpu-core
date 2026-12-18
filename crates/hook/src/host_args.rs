@@ -89,6 +89,7 @@ pub(crate) fn submit_sync_model(timeout: i32, submit: impl FnOnce(i32) -> i32) -
             .div_ceil(1_000_000) as i32
     });
     if deadline.is_some() && remaining == 0 {
+        ticket.cancel();
         return ACL_ERROR_RT_WAIT_TIMEOUT;
     }
     let result = submit(remaining);

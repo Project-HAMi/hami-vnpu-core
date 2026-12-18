@@ -52,17 +52,15 @@ pub const STATE_IDLE: LocalState = 0;
 pub const STATE_RUNNING: LocalState = 1;
 pub const STATE_MEASURING: LocalState = 2;
 
-/// Normal admission reserves one ticket from one batch in a single CAS.
-/// The low 21 bits hold the balance (manager budgets are at most 2,000,000);
-/// the upper 43 bits hold the batch. Closed batches retain their identity.
-/// Batch IDs never wrap or reopen, so an old snapshot cannot match a refill.
+/// A single atomic word holds the closed flag, 42-bit batch ID and 21-bit balance.
 #[repr(transparent)]
 #[derive(Debug)]
 pub struct NormalTokens(AtomicU64);
 
 impl NormalTokens {
+    const CLOSED: u64 = 1 << 63;
     pub const MAX_TOKENS: u64 = (1 << 21) - 1;
-    pub const MAX_BATCH: u64 = u64::MAX >> 21;
+    pub const MAX_BATCH: u64 = (Self::CLOSED - 1) >> 21;
 
     pub fn remaining(&self) -> u64 {
         self.snapshot() & Self::MAX_TOKENS
@@ -76,7 +74,7 @@ impl NormalTokens {
         }
         let mut current = self.snapshot();
         loop {
-            if batch <= current >> 21 {
+            if batch <= (current & !Self::CLOSED) >> 21 {
                 return false;
             }
             match self.0.compare_exchange_weak(
@@ -91,10 +89,27 @@ impl NormalTokens {
         }
     }
 
-    /// Invalidate positive-balance snapshots before MEASURING or lease cleanup.
-    /// Keep the batch tag so closing cannot allow the same batch to reopen.
+    /// Closing also invalidates an empty grant whose last reservation could still be canceled.
     pub fn close(&self) -> u64 {
-        self.0.fetch_and(!Self::MAX_TOKENS, Ordering::AcqRel) & Self::MAX_TOKENS
+        self.0
+            .fetch_update(Ordering::AcqRel, Ordering::Acquire, |word| {
+                Some((word & !Self::MAX_TOKENS) | Self::CLOSED)
+            })
+            .unwrap()
+            & Self::MAX_TOKENS
+    }
+
+    /// Return one unsubmitted reservation while its original grant is still open.
+    pub(crate) fn cancel(&self, batch: u64) -> bool {
+        self.0
+            .fetch_update(Ordering::AcqRel, Ordering::Acquire, |word| {
+                (batch != 0
+                    && word & Self::CLOSED == 0
+                    && word >> 21 == batch
+                    && word & Self::MAX_TOKENS < Self::MAX_TOKENS)
+                    .then(|| word + 1)
+            })
+            .is_ok()
     }
 
     pub fn snapshot(&self) -> u64 {
@@ -278,6 +293,22 @@ fn heartbeat_rejects_missing_future_and_expired_timestamps() {
 #[cfg(test)]
 mod normal_token_tests {
     use super::*;
+
+    #[test]
+    fn cancellation_cannot_reopen_or_credit_a_replacement_grant() {
+        let pool = NormalTokens(AtomicU64::new(0));
+        assert!(pool.open(42, 1));
+        assert!(pool.try_acquire(pool.snapshot(), 42));
+        assert!(pool.cancel(42));
+        assert_eq!(pool.remaining(), 1);
+        assert!(pool.try_acquire(pool.snapshot(), 42));
+        assert_eq!(pool.close(), 0);
+        assert!(!pool.cancel(42));
+        assert_eq!(pool.remaining(), 0);
+        assert!(pool.open(43, 2));
+        assert!(!pool.cancel(42));
+        assert_eq!(pool.remaining(), 2);
+    }
 
     #[test]
     fn stale_snapshot_cannot_spend_equal_balance_in_a_new_batch() {

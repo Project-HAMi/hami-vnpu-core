@@ -20,6 +20,7 @@ fn client(tokens: u64, active: bool) -> SchedulerClient {
         owner_pid: std::process::id(),
         shmem, my_proc_idx: 0, physical_id: 0,
         contexts: Mutex::new(HashMap::from([(DEFAULT_CONTEXT, Arc::new(ContextTiming {
+            shmem,
             my_slot_idx: 0,
             lock: RwLock::new(InnerLock {
                 batch_active: active,
@@ -491,6 +492,58 @@ fn unchanged_idle_state_really_blocks_in_linux_futex_until_woken() {
     assert!(calls().iter().any(|call| matches!(call, Call::Record(11, 6))));
 }
 
+
+#[test]
+fn synchronous_expiry_after_reservation_cancels_only_undispatched_work() {
+    use crate::token_observer as observed;
+    let mut c = client(1, false);
+    Arc::get_mut(&mut c.inner).unwrap().sched_policy = SchedPolicy::Fixed;
+    assert!(crate::CLIENT.set(c.clone()).is_ok());
+    observed::BARRIERS.set((Barrier::new(2), Barrier::new(2))).unwrap();
+    observed::AFTER_CAS.store(true, Ordering::Release);
+    observed::PAUSE.store(true, Ordering::Release);
+    let launch = thread::spawn(|| crate::host_args::submit_sync_model(10, |_| panic!("late dispatch")));
+    let (reached, resume) = observed::BARRIERS.get().unwrap();
+    reached.wait();
+    assert_eq!(remaining(&c), 0);
+    thread::sleep(Duration::from_millis(20));
+    resume.wait();
+    assert_eq!(launch.join().unwrap(), 107019);
+    assert_eq!(remaining(&c), 1);
+    let ctx = timing(&c);
+    let lock = ctx.lock.read().unwrap();
+    assert_eq!(lock.admitted_tokens.load(Ordering::Acquire), 0);
+    assert_eq!(lock.in_flight.load(Ordering::Acquire), 0);
+    assert!(!lock.uncertain.load(Ordering::Acquire));
+    drop(lock);
+    assert_eq!(crate::host_args::submit_sync_model(1000, |_| -61), -61);
+    assert_eq!(remaining(&c), 0);
+    assert!(ctx.lock.read().unwrap().uncertain.load(Ordering::Acquire));
+}
+
+#[test]
+fn canceled_sync_ticket_preserves_reports_and_stays_in_its_batch() {
+    let mut c = client(2, false);
+    Arc::get_mut(&mut c.inner).unwrap().sched_policy = SchedPolicy::Fixed;
+    let shared = c.inner.shmem;
+    c.wait_for_sync_token(None).unwrap().cancel();
+    assert_eq!(remaining(&c), 2);
+    close_batch(&c);
+    wait_until(|| shared.reported_count.load(Ordering::Acquire) == 1);
+    assert_eq!(shared.admitted_tokens[0].load(Ordering::Acquire), 0);
+    start_batch(&c, 43, 2);
+    submit(&c, 6);
+    c.wait_for_sync_token(None).unwrap().cancel();
+    close_batch(&c);
+    wait_until(|| shared.reported_count.load(Ordering::Acquire) == 1);
+    assert_eq!(shared.admitted_tokens[0].load(Ordering::Acquire), 1);
+    assert_eq!(shared.reports[0].duration_us.load(Ordering::Acquire), 2500);
+    start_batch(&c, 44, 2);
+    let stale = c.wait_for_sync_token(None).unwrap();
+    start_batch(&c, 45, 1);
+    stale.cancel();
+    assert_eq!(remaining(&c), 1);
+}
 
 #[test]
 fn synchronous_replay_deadline_prevents_late_debits() {
