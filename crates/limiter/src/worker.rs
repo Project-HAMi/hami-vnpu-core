@@ -739,7 +739,7 @@ impl SchedulerClient {
         start: bool,
         operation: impl FnOnce() -> i32,
     ) -> i32 {
-        if self.inner.is_stub || !self.inner.sched_policy.is_time_sliced() {
+        if !self.is_time_sliced() {
             return operation();
         }
         let stream = stream();
@@ -941,37 +941,72 @@ impl SchedulerClient {
         self.wait_for_stream_token(|| user_stream.into())
     }
 
+    pub fn is_time_sliced(&self) -> bool {
+        !self.inner.is_stub && self.inner.sched_policy.is_time_sliced()
+    }
+
     pub fn wait_for_stream_token(&self, stream: impl FnOnce() -> StreamIdentity) -> LaunchTicket {
-        if self.inner.is_stub || !self.inner.sched_policy.is_time_sliced() {
-            return LaunchTicket::default();
+        self.wait_for_admission(stream, None)
+            .expect("unbounded admission cannot time out")
+    }
+
+    pub fn wait_for_sync_token(&self, deadline: Option<Instant>) -> Option<LaunchTicket> {
+        self.wait_for_admission(|| StreamIdentity::SYNCHRONOUS, deadline)
+    }
+
+    fn wait_for_admission(
+        &self,
+        stream: impl FnOnce() -> StreamIdentity,
+        deadline: Option<Instant>,
+    ) -> Option<LaunchTicket> {
+        if !self.is_time_sliced() {
+            return Some(LaunchTicket::default());
         }
         let user_stream = stream();
+        let read_updates = || {
+            (user_stream != StreamIdentity::SYNCHRONOUS)
+                .then(|| self.inner.graph_updates.read().unwrap())
+        };
         let update_active = |updates: &HashMap<StreamIdentity, GraphUpdate>| {
             updates
                 .get(&user_stream)
                 .is_some_and(|update| update.active)
         };
-        if update_active(&self.inner.graph_updates.read().unwrap()) {
-            return LaunchTicket::default();
+        if read_updates().as_deref().is_some_and(update_active) {
+            return Some(LaunchTicket::default());
         }
 
         let timing = self.context_timing(Self::current_context());
         let wait_start = {
-            let updates = self.inner.graph_updates.read().unwrap();
-            if update_active(&updates) {
-                return LaunchTicket::default();
+            let updates = read_updates();
+            if updates.as_deref().is_some_and(update_active) {
+                return Some(LaunchTicket::default());
+            }
+            if deadline.is_some_and(|end| Instant::now() >= end) {
+                return None;
             }
             if let Some(ticket) = self.try_context_stream_token(&timing, user_stream) {
-                return ticket;
+                return Some(ticket);
             }
             Instant::now()
         };
 
         let shared = self.inner.shmem;
+        let wait = |state, interval_us: u64| {
+            let us = deadline.map_or(interval_us, |end| {
+                interval_us.min(end.saturating_duration_since(Instant::now()).as_micros() as u64)
+            });
+            if us > 0 {
+                futex::wait_timeout(&shared.state, state, us);
+            }
+        };
         let mut next_lease_check = wait_start + Duration::from_micros(LEASE_POLL_US);
         let mut lease_lost_at = None;
         loop {
             let now = Instant::now();
+            if deadline.is_some_and(|end| now >= end) {
+                return None;
+            }
             if now >= next_lease_check {
                 next_lease_check = now + Duration::from_micros(LEASE_POLL_US);
                 if self.admission_manager_is_live() {
@@ -986,14 +1021,25 @@ impl SchedulerClient {
                     unsafe { libc::_exit(78) }
                 }
             }
-            let mut lock = timing.lock.write().unwrap();
+            let mut lock = if let Some(end) = deadline {
+                let Ok(guard) = timing.lock.try_write() else {
+                    wait(shared.state.load(Ordering::Acquire), ACTIVE_PHASE_POLL_US);
+                    continue;
+                };
+                if Instant::now() >= end {
+                    return None;
+                }
+                guard
+            } else {
+                timing.lock.write().unwrap()
+            };
             assert!(
                 !timing.retired.load(Ordering::Acquire),
                 "submission uses a destroyed context"
             );
-            let updates = self.inner.graph_updates.read().unwrap();
-            if update_active(&updates) {
-                return LaunchTicket::default();
+            let updates = read_updates();
+            if updates.as_deref().is_some_and(update_active) {
+                return Some(LaunchTicket::default());
             }
             let state = shared.state.load(Ordering::Acquire);
             let batch = self.batch_id();
@@ -1020,22 +1066,23 @@ impl SchedulerClient {
                         });
                     }
                     lock.outstanding_by_stream.entry(user_stream).or_default();
-                    return Self::launch_ticket(&timing, &lock, user_stream, Some((batch, stream)));
+                    return Some(Self::launch_ticket(
+                        &timing,
+                        &lock,
+                        user_stream,
+                        Some((batch, stream)),
+                    ));
                 }
                 STATE_RUNNING => {
                     drop(updates);
                     drop(lock);
-                    futex::wait_timeout(&shared.state, STATE_RUNNING, ACTIVE_PHASE_POLL_US);
+                    wait(STATE_RUNNING, ACTIVE_PHASE_POLL_US);
                 }
                 STATE_MEASURING => {
                     drop(updates);
                     drop(lock);
                     if shared.state.load(Ordering::Acquire) == STATE_MEASURING {
-                        futex::wait_timeout(
-                            &shared.state,
-                            STATE_MEASURING,
-                            GRAPH_UPDATE_RECHECK_US,
-                        );
+                        wait(STATE_MEASURING, GRAPH_UPDATE_RECHECK_US);
                     }
                 }
                 _ => {
@@ -1044,7 +1091,7 @@ impl SchedulerClient {
                         >= shared.overdraft_timeout_us.load(Ordering::Relaxed) as u128;
                     if limit > 0 && self.try_idle_overdraft(timed_out) {
                         lock.outstanding_by_stream.entry(user_stream).or_default();
-                        return Self::launch_ticket(&timing, &lock, user_stream, None);
+                        return Some(Self::launch_ticket(&timing, &lock, user_stream, None));
                     }
                     drop(updates);
                     drop(lock);
@@ -1057,7 +1104,7 @@ impl SchedulerClient {
                         } else {
                             GRAPH_UPDATE_RECHECK_US
                         };
-                        futex::wait_timeout(&shared.state, STATE_IDLE, interval_us);
+                        wait(STATE_IDLE, interval_us);
                     }
                 }
             }

@@ -493,6 +493,31 @@ fn unchanged_idle_state_really_blocks_in_linux_futex_until_woken() {
 
 
 #[test]
+fn synchronous_replay_deadline_prevents_late_debits() {
+    let c = client(2, false);
+    c.wait_for_sync_token(None).unwrap().complete(true);
+    assert!(c.wait_for_sync_token(Some(Instant::now())).is_none());
+    assert_eq!(remaining(&c), 1);
+    let ctx = timing(&c);
+    let guard = ctx.lock.write().unwrap();
+    let deadline = Instant::now() + Duration::from_millis(5);
+    assert!(c.wait_for_sync_token(Some(deadline)).is_none());
+    drop(guard);
+    assert_eq!(remaining(&c), 1);
+    let updates = c.inner.graph_updates.write().unwrap();
+    let deadline = Instant::now() + Duration::from_secs(1);
+    c.wait_for_sync_token(Some(deadline)).unwrap().complete(true);
+    drop(updates);
+    assert_eq!(remaining(&c), 0);
+    for state in [STATE_RUNNING, STATE_MEASURING, STATE_IDLE] {
+        c.inner.shmem.state.store(state, Ordering::Release);
+        let deadline = Instant::now() + Duration::from_millis(2);
+        assert!(c.wait_for_sync_token(Some(deadline)).is_none());
+        assert!(Instant::now() >= deadline);
+    }
+}
+
+#[test]
 fn synchronous_replay_is_independent_of_default_stream_updates_and_timing() {
     let c = client(1, false);
     assert_eq!(c.graph_task_update(|| 0.into(), true, || 0), 0);

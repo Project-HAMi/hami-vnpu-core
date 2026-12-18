@@ -112,10 +112,9 @@ pub extern "C" fn rtModelExecute(mdl: u64, stm: u64, flag: u32) -> u64 {
 /// # Safety
 /// The model must be valid for synchronous CANN execution.
 pub unsafe extern "C" fn aclmdlRIExecute(model: *mut c_void, timeout: i32) -> i32 {
-    crate::host_args::submit_acl_launch(
-        None,
-        || true,
-        || passthrough!("aclmdlRIExecute", (*mut c_void, i32) -> i32, -1; model, timeout),
+    crate::host_args::submit_sync_model(
+        timeout,
+        |remaining| passthrough!("aclmdlRIExecute", (*mut c_void, i32) -> i32, -1; model, remaining),
     )
 }
 
@@ -124,7 +123,7 @@ pub unsafe extern "C" fn aclmdlRIExecute(model: *mut c_void, timeout: i32) -> i3
 /// The model and stream must satisfy the CANN graph replay contract.
 pub unsafe extern "C" fn aclmdlRIExecuteAsync(model: *mut c_void, stream: *mut c_void) -> i32 {
     crate::host_args::submit_acl_launch(
-        Some(stream as u64),
+        stream as u64,
         || true,
         || passthrough!("aclmdlRIExecuteAsync", (*mut c_void, *mut c_void) -> i32, -1; model, stream),
     )

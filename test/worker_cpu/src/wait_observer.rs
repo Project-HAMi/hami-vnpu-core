@@ -39,15 +39,24 @@ impl<T> RwLock<T> {
     pub fn new(value: T) -> Self { Self(std::sync::RwLock::new(value)) }
     pub fn read(&self) -> LockResult<RwLockReadGuard<'_, T>> { self.0.read() }
     pub fn try_read(&self) -> TryLockResult<RwLockReadGuard<'_, T>> { self.0.try_read() }
-    pub fn try_write(&self) -> TryLockResult<RwLockWriteGuard<'_, T>> { self.0.try_write() }
+    pub fn try_write(&self) -> TryLockResult<WriteGuard<'_, T>> {
+        use std::sync::TryLockError;
+        match self.0.try_write() {
+            Ok(guard) => Ok(WriteGuard(Some(guard), false)),
+            Err(TryLockError::WouldBlock) => Err(TryLockError::WouldBlock),
+            Err(TryLockError::Poisoned(e)) => Err(TryLockError::Poisoned(PoisonError::new(
+                WriteGuard(Some(e.into_inner()), false),
+            ))),
+        }
+    }
     pub fn write(&self) -> LockResult<WriteGuard<'_, T>> {
         match self.0.write() {
-            Ok(guard) => Ok(WriteGuard(Some(guard))),
-            Err(error) => Err(PoisonError::new(WriteGuard(Some(error.into_inner())))),
+            Ok(guard) => Ok(WriteGuard(Some(guard), true)),
+            Err(error) => Err(PoisonError::new(WriteGuard(Some(error.into_inner()), true))),
         }
     }
 }
-pub struct WriteGuard<'a, T>(Option<RwLockWriteGuard<'a, T>>);
+pub struct WriteGuard<'a, T>(Option<RwLockWriteGuard<'a, T>>, bool);
 impl<T> Deref for WriteGuard<'_, T> {
     type Target = T;
     fn deref(&self) -> &T { self.0.as_ref().unwrap() }
@@ -58,6 +67,7 @@ impl<T> DerefMut for WriteGuard<'_, T> {
 impl<T> Drop for WriteGuard<'_, T> {
     fn drop(&mut self) {
         drop(self.0.take());
+        if !self.1 { return; }
         WRITE_UNLOCKS.fetch_add(1, Ordering::Release);
         if CHANGE_AFTER_UNLOCK.swap(false, Ordering::AcqRel) { publish_next_batch(); }
     }

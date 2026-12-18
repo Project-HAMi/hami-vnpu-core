@@ -4,9 +4,11 @@ use std::cell::Cell;
 use std::ffi::c_void;
 use std::sync::atomic::AtomicPtr;
 use std::thread::LocalKey;
+use std::time::{Duration, Instant};
 
 use limiter::externed_api::RT_ERROR_NONE;
-use limiter::worker::StreamIdentity;
+
+const ACL_ERROR_RT_WAIT_TIMEOUT: i32 = 107019;
 
 thread_local! {
     // A fork child checks its PID before reusing the enclosing native scope.
@@ -52,23 +54,45 @@ pub(crate) fn submit_legacy_launch(stream: u64, submit: impl FnOnce() -> u64) ->
 }
 
 pub(crate) fn submit_acl_launch(
-    stream: Option<u64>,
+    stream: u64,
     should_admit: impl FnOnce() -> bool,
     submit: impl FnOnce() -> i32,
 ) -> i32 {
     let scope = NativeScope::enter(&ACL_LAUNCH_PID);
     let ticket = (scope.outermost && should_admit()).then(|| {
-        crate::npu_limiter().wait_for_stream_token(|| {
-            stream.map_or(
-                StreamIdentity::SYNCHRONOUS,
-                crate::ownership::stream_identity,
-            )
-        })
+        crate::npu_limiter().wait_for_stream_token(|| crate::ownership::stream_identity(stream))
     });
     let result = submit();
     if let Some(ticket) = ticket {
         ticket.complete(result == 0);
     }
+    result
+}
+
+/// A positive CANN timeout covers both admission and synchronous execution.
+pub(crate) fn submit_sync_model(timeout: i32, submit: impl FnOnce(i32) -> i32) -> i32 {
+    let scope = NativeScope::enter(&ACL_LAUNCH_PID);
+    if !scope.outermost {
+        return submit(timeout);
+    }
+    let deadline = (timeout > 0).then(|| Instant::now() + Duration::from_millis(timeout as u64));
+    let client = crate::npu_limiter();
+    if !client.is_time_sliced() {
+        return submit(timeout);
+    }
+    let Some(ticket) = client.wait_for_sync_token(deadline) else {
+        return ACL_ERROR_RT_WAIT_TIMEOUT;
+    };
+    let remaining = deadline.map_or(timeout, |end| {
+        end.saturating_duration_since(Instant::now())
+            .as_nanos()
+            .div_ceil(1_000_000) as i32
+    });
+    if deadline.is_some() && remaining == 0 {
+        return ACL_ERROR_RT_WAIT_TIMEOUT;
+    }
+    let result = submit(remaining);
+    ticket.complete(result == 0);
     result
 }
 
@@ -123,7 +147,7 @@ pub unsafe extern "C" fn aclrtLaunchKernelWithHostArgs(
 ) -> i32 {
     let real = real();
     submit_acl_launch(
-        Some(stream as u64),
+        stream as u64,
         || should_admit_host_args(stream as u64),
         || unsafe {
             real(
