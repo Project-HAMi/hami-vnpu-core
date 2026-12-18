@@ -117,11 +117,13 @@ int main(int argc, char **argv) {
     update_errors(0, 0);
     int (*acl_update_begin)(void *, void *) = dlsym(RTLD_DEFAULT, "aclmdlRICaptureTaskUpdateBegin");
     int (*acl_update_end)(void *) = dlsym(RTLD_DEFAULT, "aclmdlRICaptureTaskUpdateEnd");
+    int (*acl_replay_sync)(void *, int32_t) = dlsym(RTLD_DEFAULT, "aclmdlRIExecute");
     int (*acl_replay)(void *, void *) = dlsym(RTLD_DEFAULT, "aclmdlRIExecuteAsync");
     void (*graph_mode)(int, int) = dlsym(acl, "fake_graph_mode");
-    assert(acl_update_begin && acl_update_end && acl_replay && graph_mode);
+    assert(acl_update_begin && acl_update_end && acl_replay_sync && acl_replay && graph_mode);
     assert((void *)acl_update_begin != dlsym(acl, "aclmdlRICaptureTaskUpdateBegin"));
     assert((void *)acl_update_end != dlsym(acl, "aclmdlRICaptureTaskUpdateEnd"));
+    assert((void *)acl_replay_sync != dlsym(acl, "aclmdlRIExecute"));
     assert((void *)acl_replay != dlsym(acl, "aclmdlRIExecuteAsync"));
     for (int delegation = 0; delegation <= 1; ++delegation) {
         graph_mode(delegation, 0);
@@ -131,11 +133,15 @@ int main(int argc, char **argv) {
         assert(!legacy(0, 0, 0, 0, 0, 0x5678, 0));
         assert(atomic_load(tokens) == before);
         assert(!acl_update_end((void *)0x5678));
-        assert(!acl_replay((void *)0x5432, (void *)0x5678));
+        assert(!acl_replay_sync((void *)0x5432, -1));
         assert(atomic_load(tokens) == before - 1);
-        graph_mode(delegation, -61);
-        assert(acl_replay((void *)0x5432, (void *)0x5678) == -61);
+        assert(!acl_replay((void *)0x5432, (void *)0x5678));
         assert(atomic_load(tokens) == before - 2);
+        graph_mode(delegation, -61);
+        assert(acl_replay_sync((void *)0x5432, 1234) == -61);
+        assert(atomic_load(tokens) == before - 3);
+        assert(acl_replay((void *)0x5432, (void *)0x5678) == -61);
+        assert(atomic_load(tokens) == before - 4);
     }
     for (int delegation = 0; delegation <= 2; ++delegation) {
         mode(delegation); uint64_t before = atomic_load(tokens); call(); call();

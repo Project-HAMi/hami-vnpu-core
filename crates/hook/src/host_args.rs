@@ -6,6 +6,7 @@ use std::sync::atomic::AtomicPtr;
 use std::thread::LocalKey;
 
 use limiter::externed_api::RT_ERROR_NONE;
+use limiter::worker::StreamIdentity;
 
 thread_local! {
     // A fork child checks its PID before reusing the enclosing native scope.
@@ -51,13 +52,18 @@ pub(crate) fn submit_legacy_launch(stream: u64, submit: impl FnOnce() -> u64) ->
 }
 
 pub(crate) fn submit_acl_launch(
-    stream: u64,
+    stream: Option<u64>,
     should_admit: impl FnOnce() -> bool,
     submit: impl FnOnce() -> i32,
 ) -> i32 {
     let scope = NativeScope::enter(&ACL_LAUNCH_PID);
     let ticket = (scope.outermost && should_admit()).then(|| {
-        crate::npu_limiter().wait_for_stream_token(|| crate::ownership::stream_identity(stream))
+        crate::npu_limiter().wait_for_stream_token(|| {
+            stream.map_or(
+                StreamIdentity::SYNCHRONOUS,
+                crate::ownership::stream_identity,
+            )
+        })
     });
     let result = submit();
     if let Some(ticket) = ticket {
@@ -117,7 +123,7 @@ pub unsafe extern "C" fn aclrtLaunchKernelWithHostArgs(
 ) -> i32 {
     let real = real();
     submit_acl_launch(
-        stream as u64,
+        Some(stream as u64),
         || should_admit_host_args(stream as u64),
         || unsafe {
             real(

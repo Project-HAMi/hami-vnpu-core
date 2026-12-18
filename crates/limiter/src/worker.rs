@@ -125,6 +125,18 @@ struct InnerLock {
     measurement: Measurement,
 }
 
+impl InnerLock {
+    fn can_track_stream(&self, stream: StreamIdentity) -> bool {
+        let asynchronous = self
+            .streams
+            .iter()
+            .filter(|s| s.stream != StreamIdentity::SYNCHRONOUS);
+        self.streams.len() < MAX_MEASURED_STREAMS
+            || stream == StreamIdentity::SYNCHRONOUS
+            || asynchronous.count() < MAX_MEASURED_STREAMS
+    }
+}
+
 #[derive(Debug)]
 struct DispatchStream {
     stream: StreamIdentity,
@@ -138,6 +150,9 @@ pub struct StreamIdentity {
 }
 
 impl StreamIdentity {
+    /// Reserve an invalid context for synchronous calls with no caller stream.
+    pub const SYNCHRONOUS: Self = Self::new(0, u64::MAX);
+
     pub const fn new(handle: u64, generation: u64) -> Self {
         Self { handle, generation }
     }
@@ -997,7 +1012,7 @@ impl SchedulerClient {
                         .streams
                         .iter()
                         .position(|known| known.stream == user_stream);
-                    if stream.is_none() && lock.streams.len() < MAX_MEASURED_STREAMS {
+                    if stream.is_none() && lock.can_track_stream(user_stream) {
                         stream = Some(lock.streams.len());
                         lock.streams.push(DispatchStream {
                             stream: user_stream,
@@ -1070,7 +1085,8 @@ impl SchedulerClient {
         shared.measurement_started_us[timing.my_slot_idx].store(0, Ordering::Relaxed);
         shared.active_workers.fetch_add(1, Ordering::Release);
 
-        if !lock.outstanding_by_stream.contains_key(&stream)
+        if stream != StreamIdentity::SYNCHRONOUS
+            && !lock.outstanding_by_stream.contains_key(&stream)
             && matches!(lock.measurement, Measurement::Available)
         {
             let mut event = timing.start_event.load(Ordering::Relaxed);
@@ -1251,7 +1267,10 @@ impl SchedulerClient {
         };
         if !streams.is_empty() && self.is_measuring(batch) {
             let mut tails = timing.tail_events.lock().unwrap();
-            let recorded = streams.iter().enumerate().all(|(index, &stream)| {
+            let asynchronous = streams
+                .iter()
+                .filter(|&&s| s != StreamIdentity::SYNCHRONOUS);
+            let recorded = asynchronous.enumerate().all(|(index, &stream)| {
                 if index == tails.len() {
                     let mut event = 0;
                     if check_rts!(unsafe { create_measurement_event(&mut event) }) != 0

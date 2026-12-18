@@ -22,7 +22,8 @@ slot so the real supervisor cannot replace the fixture's controlled token state.
 - A failed capture-status query still takes the admission path.
 - Delegation through all five existing compute hooks and recursive HostArgs
   calls consume one token for the outer operation; errors restore that scope.
-- Independent graph replay retains the existing admission behavior.
+- Synchronous and asynchronous replays preserve arguments and errors and consume
+  one token even when CANN delegates to `rtModelExecute`.
 - Four concurrent callers and a fork inside the provider do not share an
   admission bypass incorrectly.
 

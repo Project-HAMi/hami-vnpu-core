@@ -30,6 +30,11 @@ int aclmdlRICaptureTaskUpdateBegin(void *stream, void *group) {
 int aclmdlRICaptureTaskUpdateEnd(void *stream) {
     return graph_delegation ? rtsStreamEndTaskUpdate(stream) : fake_end_task_update(stream);
 }
+int aclmdlRIExecute(void *model, int32_t timeout) {
+    assert(model == (void *)0x5432 && timeout == (replay_error ? 1234 : -1));
+    if (graph_delegation) assert(!rtModelExecute((uintptr_t)model, 0, 0));
+    return replay_error;
+}
 int aclmdlRIExecuteAsync(void *model, void *stream) {
     assert(model == (void *)0x5432 && stream == (void *)0x5678);
     if (graph_delegation) assert(!rtModelExecute((uintptr_t)model, (uintptr_t)stream, 0));

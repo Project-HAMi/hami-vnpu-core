@@ -493,6 +493,42 @@ fn unchanged_idle_state_really_blocks_in_linux_futex_until_woken() {
 
 
 #[test]
+fn synchronous_replay_is_independent_of_default_stream_updates_and_timing() {
+    let c = client(1, false);
+    assert_eq!(c.graph_task_update(|| 0.into(), true, || 0), 0);
+    let ticket = c.wait_for_stream_token(|| StreamIdentity::SYNCHRONOUS);
+    assert_eq!(remaining(&c), 0);
+    assert_eq!(c.graph_task_update(|| 0.into(), false, || 0), 0);
+    close_batch(&c);
+    ticket.complete(true);
+    wait_until(|| c.inner.shmem.reported_count.load(Ordering::Acquire) == 1);
+    assert_eq!(c.inner.shmem.reports[0].duration_us.load(Ordering::Acquire), 0);
+    assert!(!calls().iter().any(|call| matches!(call, Call::Record(..))));
+}
+
+#[test]
+fn synchronous_replay_preserves_async_tails_in_a_mixed_batch() {
+    let streams: Vec<_> = (1..=MAX_MEASURED_STREAMS as u64).collect();
+    for sync_first in [true, false] {
+        let c = client(streams.len() as u64 + 1, false);
+        let sync = || c.wait_for_stream_token(|| StreamIdentity::SYNCHRONOUS).complete(true);
+        if sync_first { sync(); }
+        for &stream in &streams { submit(&c, stream); }
+        if !sync_first { sync(); }
+        assert_eq!(remaining(&c), 0);
+        clear_calls();
+        close_batch(&c);
+        wait_until(|| c.inner.shmem.reported_count.load(Ordering::Acquire) == 1);
+        assert_eq!(c.inner.shmem.reports[0].duration_us.load(Ordering::Acquire), 0);
+        let tails: Vec<_> = calls().into_iter().filter_map(|call| match call {
+            Call::Record(_, stream) => Some(stream),
+            _ => None,
+        }).collect();
+        assert_eq!(tails, streams);
+    }
+}
+
+#[test]
 fn default_stream_reports_after_its_context_tail_completes() {
     let c = client(1, false);
     let context = 101;

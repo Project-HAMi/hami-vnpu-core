@@ -48,7 +48,8 @@ SPATIAL_APIS = ACL_HOOKS | {
 # use that variant; they are not hard-linked requirements of libvnpu.
 OPTIONAL_RUNTIME_APIS = {"rtStreamCreateWithConfig"}
 GRAPH_HOOKS = {
-    "aclmdlRIExecuteAsync", "aclmdlRICaptureTaskUpdateBegin", "aclmdlRICaptureTaskUpdateEnd",
+    "aclmdlRIExecute", "aclmdlRIExecuteAsync",
+    "aclmdlRICaptureTaskUpdateBegin", "aclmdlRICaptureTaskUpdateEnd",
     "rtsStreamBeginTaskUpdate", "rtsStreamEndTaskUpdate",
 }
 OPTIONAL_TIMING_APIS = {
