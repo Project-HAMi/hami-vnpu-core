@@ -146,7 +146,11 @@ type StreamGet = unsafe extern "C" fn(*mut c_void, i32, *mut u32) -> i32;
 type StreamSet = unsafe extern "C" fn(*mut c_void, i32, u32) -> i32;
 
 fn current_device() -> i32 {
-    let get: unsafe extern "C" fn(*mut i32) -> i32 = unsafe { symbol(c"aclrtGetDevice") };
+    static GET_DEVICE: std::sync::atomic::AtomicPtr<c_void> =
+        std::sync::atomic::AtomicPtr::new(std::ptr::null_mut());
+    let address = limiter::dynamic::resolve_sdk_symbol(&GET_DEVICE, c"aclrtGetDevice")
+        .unwrap_or_else(|| fatal("aclrtGetDevice"));
+    let get: unsafe extern "C" fn(*mut i32) -> i32 = unsafe { std::mem::transmute(address) };
     let mut device = -1;
     if unsafe { get(&mut device) } != 0 {
         fatal("cannot obtain current device");
