@@ -206,9 +206,6 @@ fn missing_runtime_symbol<T>(name: &str, fallback: T) -> T {
 }
 
 macro_rules! passthrough {
-    (acl $name:ident, ($($sig:tt)*), $($arg:expr),*) => {
-        passthrough!(@cached &native::$name, stringify!($name), ($($sig)*) -> i32, -1; $($arg),*)
-    };
     ($name:expr, ($($sig:tt)*), $($arg:expr),*) => {
         passthrough!($name, ($($sig)*) -> u64, u64::MAX; $($arg),*)
     };

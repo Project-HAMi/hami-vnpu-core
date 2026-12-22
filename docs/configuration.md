@@ -78,7 +78,7 @@ Memory queries preserve CANN's requested pool/type mapping and native errors. Wi
 
 `libvnpu.so` has no link-time CANN/runtime/DCMI dependency. It looks up SDK symbols only when used, including SDKs loaded with `RTLD_LOCAL`; missing optional symbols are retried after a later `dlopen`. Without resource configuration, preloading stays passive and runtime hooks pass through. Explicit resource settings still require valid manager configuration.
 
-On glibc Linux (AArch64 and x86-64), configured workloads use the same HBM ledger for linked AscendCL memory calls and for `dlsym` lookups on a `libascendcl.so` handle, including versioned filenames. Only memory symbols present in the selected SDK are redirected. Other libraries, `RTLD_DEFAULT` and `RTLD_NEXT` keep their normal lookup scope.
+On glibc Linux (AArch64 and x86-64), configured workloads use the same HBM ledger for linked AscendCL memory calls and for `dlsym` lookups on a `libascendcl.so` handle, including versioned filenames. The two paths keep separate function pointers because CANN can supply different implementations. Only memory symbols present in the selected SDK are redirected. Other libraries, `RTLD_DEFAULT` and `RTLD_NEXT` keep their normal lookup scope.
 
 Mount a container-specific `/etc/ld.so.preload` containing the absolute library path to inject it into child processes without changing framework commands. Keep this mount within workload containers. Prepare compatible CANN/driver libraries and their search paths before launching NPU applications. Setting the two verification roots does not install dependencies or configure runtime lookup.
 

@@ -67,8 +67,16 @@ static void handler(int signal) {
 }
 
 typedef int (*Allocate)(void **, size_t, int);
+static pthread_barrier_t lookup_start;
+
+static void *provider(void *symbol) {
+    Dl_info info;
+    assert(symbol && dladdr(symbol, &info));
+    return info.dli_fbase;
+}
 
 static void *lookup_thread(void *handle) {
+    pthread_barrier_wait(&lookup_start);
     Allocate allocate = (Allocate)dlsym(handle, "aclrtMallocAlign32");
     assert(allocate && allocate(NULL, 0, 0) == 42);
     return (void *)allocate;
@@ -87,26 +95,31 @@ static void check_lookups(const char *path, const char *other) {
     void *unrelated = dlopen(other, RTLD_LOCAL | RTLD_NOW);
     assert(unrelated);
     void *foreign = dlsym(unrelated, "aclrtMallocAlign32");
-    assert(foreign && foreign != hook);
+    assert(provider(foreign) != provider(hook));
     assert(dlclose(unrelated) == 0);
     void *isolated = dlmopen(LM_ID_NEWLM, path, RTLD_LOCAL | RTLD_NOW);
     assert(isolated);
     foreign = dlsym(isolated, "aclrtMallocAlign32");
-    assert(foreign && foreign != hook && !dlerror());
+    assert(!dlerror() && provider(foreign) != provider(hook));
     assert(dlclose(isolated) == 0);
 
     pthread_t workers[8];
+    assert(pthread_barrier_init(&lookup_start, NULL, 8) == 0);
     for (int i = 0; i < 8; ++i)
         assert(pthread_create(&workers[i], NULL, lookup_thread, acl) == 0);
     int managed = getenv("NPU_GLOBAL_SHM_PATH") != NULL;
+    void *resolved = NULL;
     for (int i = 0; i < 8; ++i) {
         void *result = NULL;
         assert(pthread_join(workers[i], &result) == 0);
-        assert((result == hook) == managed);
+        assert((provider(result) == provider(hook)) == managed);
+        assert(!resolved || result == resolved);
+        resolved = result;
     }
+    assert(pthread_barrier_destroy(&lookup_start) == 0);
     assert(dlclose(acl) == 0);
     if (managed)
-        assert(((Allocate)hook)(NULL, 0, 0) == 42);
+        assert(((Allocate)resolved)(NULL, 0, 0) == 42);
 }
 
 static void check_passive(void) {

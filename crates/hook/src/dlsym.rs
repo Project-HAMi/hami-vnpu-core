@@ -7,6 +7,12 @@ use std::sync::atomic::{AtomicPtr, Ordering};
 
 use limiter::dynamic::native_dlsym;
 
+pub(crate) struct Binding {
+    pub linked: *mut c_void,
+    pub explicit: *mut c_void,
+    pub cache: &'static AtomicPtr<c_void>,
+}
+
 /// Public prefix of glibc's link_map returned by RTLD_DI_LINKMAP.
 #[repr(C)]
 struct LinkMap {
@@ -26,24 +32,33 @@ fn is_ascendcl(path: &[u8]) -> bool {
             })
 }
 
-/// Keep an RTLD_LOCAL backend alive while its address is cached by the hook.
-unsafe fn bind_acl(handle: *mut c_void, cache: &AtomicPtr<c_void>, address: *mut c_void) -> bool {
+unsafe fn ascendcl_path(handle: *mut c_void) -> Option<*const c_char> {
     let mut map: *mut LinkMap = ptr::null_mut();
     if unsafe { libc::dlinfo(handle, libc::RTLD_DI_LINKMAP, (&raw mut map).cast()) } != 0
         || map.is_null()
     {
-        return false;
+        return None;
     }
     let path = unsafe { (*map).name };
     if path.is_null() || !is_ascendcl(unsafe { CStr::from_ptr(path) }.to_bytes()) {
-        return false;
+        return None;
     }
     let mut namespace = libc::LM_ID_BASE;
     if unsafe { libc::dlinfo(handle, libc::RTLD_DI_LMID, (&raw mut namespace).cast()) } != 0
         || namespace != libc::LM_ID_BASE
     {
-        return false;
+        return None;
     }
+    Some(path)
+}
+
+/// Keep an RTLD_LOCAL backend alive while its address is cached by the hook.
+unsafe fn bind_acl(
+    handle: *mut c_void,
+    path: *const c_char,
+    cache: &AtomicPtr<c_void>,
+    address: *mut c_void,
+) -> bool {
     let current = cache.load(Ordering::Acquire);
     if !current.is_null() {
         return current == address;
@@ -74,14 +89,17 @@ unsafe extern "C" fn explicit(handle: *mut c_void, symbol: *const c_char) -> *mu
         return address;
     }
     let name = unsafe { CStr::from_ptr(symbol) };
-    let Some((hook, cache)) = crate::memory_acl::binding(name.to_bytes()) else {
+    let Some(binding) = crate::memory_acl::binding(name.to_bytes()) else {
         return address;
     };
-    if address != hook
-        && limiter::config::vnpu_configuration_requested()
-        && unsafe { bind_acl(handle, cache, address) }
-    {
-        return hook;
+    if address == binding.linked || !limiter::config::vnpu_configuration_requested() {
+        return address;
+    }
+    let Some(path) = (unsafe { ascendcl_path(handle) }) else {
+        return address;
+    };
+    if unsafe { bind_acl(handle, path, binding.cache, address) } {
+        return binding.explicit;
     }
     address
 }
