@@ -6,6 +6,39 @@ use limiter::worker::AllocationKind;
 
 use crate::memory;
 
+/// Each ACL hook and its explicit-handle lookup must agree on the same native backend.
+macro_rules! memory_symbols {
+    ($($name:ident),+ $(,)?) => {
+        #[allow(non_upper_case_globals)]
+        mod native {
+            use std::sync::atomic::AtomicPtr;
+            $(pub(super) static $name: AtomicPtr<libc::c_void> = AtomicPtr::new(std::ptr::null_mut());)+
+        }
+
+        #[cfg(all(target_os = "linux", target_env = "gnu", any(target_arch = "aarch64", target_arch = "x86_64")))]
+        pub(crate) fn binding(name: &[u8]) -> Option<(*mut c_void, &'static std::sync::atomic::AtomicPtr<c_void>)> {
+            $(if name == stringify!($name).as_bytes() {
+                return Some(($name as *mut c_void, &native::$name));
+            })+
+            None
+        }
+    };
+}
+
+memory_symbols!(
+    aclrtMalloc,
+    aclrtMallocAlign32,
+    aclrtMallocCached,
+    aclrtMallocWithCfg,
+    aclrtMallocForTaskScheduler,
+    aclrtMallocPhysical,
+    aclrtFree,
+    aclrtFreeWithDevSync,
+    aclrtFreePhysical,
+    aclrtMemRetainAllocationHandle,
+    aclrtGetMemInfo,
+);
+
 macro_rules! virtual_allocators {
     ($($name:ident),+ $(,)?) => {
         $(
@@ -14,7 +47,7 @@ macro_rules! virtual_allocators {
             /// The arguments must satisfy the native AscendCL allocation contract.
             pub unsafe extern "C" fn $name(output: *mut *mut c_void, size: usize, policy: i32) -> i32 {
                 memory::allocate_virtual(output as u64, size as u64, false, || {
-                    passthrough!(stringify!($name), (*mut *mut c_void, usize, i32) -> i32, output, size, policy)
+                    passthrough!(acl $name, (*mut *mut c_void, usize, i32), output, size, policy)
                         as u64
                 }) as i32
             }
@@ -38,8 +71,8 @@ macro_rules! configured_allocators {
             ) -> i32 {
                 let native = || {
                     passthrough!(
-                        stringify!($name),
-                        (*mut *mut c_void, usize, i32, *mut c_void) -> i32,
+                        acl $name,
+                        (*mut *mut c_void, usize, i32, *mut c_void),
                         output, size, policy, config
                     ) as u64
                 };
@@ -77,8 +110,8 @@ pub unsafe extern "C" fn aclrtMallocPhysical(
 ) -> i32 {
     let native = || {
         passthrough!(
-            "aclrtMallocPhysical",
-            (*mut *mut c_void, usize, *const c_void, u64) -> i32,
+            acl aclrtMallocPhysical,
+            (*mut *mut c_void, usize, *const c_void, u64),
             handle, size, prop, flags
         ) as u64
     };
@@ -119,7 +152,7 @@ macro_rules! free_wrappers {
             /// The handle must satisfy the native AscendCL free contract.
             pub unsafe extern "C" fn $name(handle: *mut c_void) -> i32 {
                 memory::free_with_accounting(handle as u64, AllocationKind::$kind, || {
-                    passthrough!(stringify!($name), (*mut c_void) -> i32, handle) as u64
+                    passthrough!(acl $name, (*mut c_void), handle) as u64
                 }) as i32
             }
         )+
@@ -137,7 +170,7 @@ pub unsafe extern "C" fn aclrtMemRetainAllocationHandle(
 ) -> i32 {
     memory::retain_with_accounting(handle as u64, || {
         passthrough!(
-            "aclrtMemRetainAllocationHandle", (*mut c_void, *mut *mut c_void) -> i32, address, handle
+            acl aclrtMemRetainAllocationHandle, (*mut c_void, *mut *mut c_void), address, handle
         ) as u64
     }) as i32
 }
@@ -147,8 +180,7 @@ pub unsafe extern "C" fn aclrtMemRetainAllocationHandle(
 /// The output pointers must satisfy the native AscendCL query contract.
 pub unsafe extern "C" fn aclrtGetMemInfo(attr: i32, free: *mut usize, total: *mut usize) -> i32 {
     let native = || {
-        passthrough!("aclrtGetMemInfo", (i32, *mut usize, *mut usize) -> i32, attr, free, total)
-            as u64
+        passthrough!(acl aclrtGetMemInfo, (i32, *mut usize, *mut usize), attr, free, total) as u64
     };
     let result = unsafe { memory::query_hbm(free, total, native) };
     result as i32

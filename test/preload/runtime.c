@@ -1,3 +1,5 @@
+#define _GNU_SOURCE
+#include <dlfcn.h>
 #include <stdint.h>
 #include <stdlib.h>
 
@@ -7,6 +9,15 @@ __attribute__((constructor)) static void forbid_load(void) {
     abort();
 }
 #endif
+
+int aclrtMallocAlign32(void **out, size_t size, int policy) {
+    (void)out; (void)size; (void)policy;
+    return 42;
+}
+
+int local_symbol_visible(void) {
+    return dlsym(RTLD_DEFAULT, "local_symbol_visible") == (void *)local_symbol_visible;
+}
 
 uint64_t rtFree(uint64_t address) {
     (void)address;

@@ -1,5 +1,6 @@
 #define _GNU_SOURCE
 #include <assert.h>
+#include <dlfcn.h>
 #include <fcntl.h>
 #include <inttypes.h>
 #include <stdatomic.h>
@@ -87,6 +88,33 @@ static void expect_free(size_t mib) {
     assert(free == mib * MIB && total == 4096 * MIB);
 }
 
+static void test_acl_handle(void) {
+    void *acl = dlopen("libascendcl.so", RTLD_NOW | RTLD_LOCAL);
+    assert(acl);
+    int (*allocate)(void **, size_t, int) = dlsym(acl, "aclrtMallocAlign32");
+    int (*release)(void *) = dlsym(acl, "aclrtFree");
+    int (*query)(int, size_t *, size_t *) = dlsym(acl, "aclrtGetMemInfo");
+    assert(allocate && release && query);
+    void *ptr = NULL;
+    expect_free(3968);
+    assert(allocate(&ptr, 512 * MIB, 0) == 0);
+    expect_free(3456);
+    size_t free, total;
+    assert(query(1, &free, &total) == 0 && free == 3456 * MIB && total == 4096 * MIB);
+    void *denied = NULL;
+    assert(allocate(&denied, 4096 * MIB, 0) == 207001);
+    assert(!denied && fake_allocations() == 1);
+    fake_fail_free(123);
+    assert(release(ptr) == 123);
+    expect_free(3456);
+    assert(release(ptr) == 0);
+    expect_free(3968);
+    fake_fail_alloc(456);
+    assert(allocate(&ptr, 512 * MIB, 0) == 456);
+    expect_free(3968);
+    assert(dlclose(acl) == 0);
+}
+
 /* Driver ID 1 belongs to visible device 0, while visible device 1 is another card. */
 static void test_configured_allocations(void) {
     int (*const allocators[])(void **, size_t, int, void *) = {
@@ -163,6 +191,10 @@ int main(int argc, char **argv) {
         uint64_t used = used_env ? strtoull(used_env, NULL, 10) * MIB : 1024 * MIB;
         domain(local, 7, quota, used);
         domain(local, 3, quota, allocations ? 0 : 2048 * MIB);
+    }
+    if (getenv("FAKE_ACL_HANDLE")) {
+        test_acl_handle();
+        return 0;
     }
     if (allocations) {
         test_allocations();

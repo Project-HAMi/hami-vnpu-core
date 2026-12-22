@@ -20,10 +20,10 @@ def main():
     with tempfile.TemporaryDirectory(prefix="vnpu-memory-info-") as directory:
         root = Path(directory)
         subprocess.run(["cc", "-std=c11", "-Wall", "-Wextra", "-Werror", "-shared", "-fPIC",
-                        str(source / "runtime.c"), "-o", str(root / "libruntime.so")], check=True, timeout=60)
-        (root / "libascendcl.so").symlink_to("libruntime.so")
+                        str(source / "runtime.c"), "-o", str(root / "libascendcl.so")], check=True, timeout=60)
+        (root / "libruntime.so").symlink_to("libascendcl.so")
         subprocess.run(["cc", "-std=c11", "-Wall", "-Wextra", "-Werror",
-                        str(source / "probe.c"), "-L" + str(root), "-lruntime",
+                        str(source / "probe.c"), "-L" + str(root), "-lascendcl", "-ldl",
                         "-o", str(root / "probe")], check=True, timeout=60)
         clean = {k: v for k, v in os.environ.items()
                  if not k.startswith(("NPU_", "FAKE_"))
@@ -83,6 +83,7 @@ def main():
         case("acl-unconfigured-query", 1, 6144 * mib, 8192 * mib, configured=False, device_queries=0,
              settings={"FAKE_ACL_QUERY": "1"})
         case("acl-allocation-ledger", 1, 0, 0, settings={"FAKE_TEST_ALLOCATIONS": "1", "FAKE_USED_MB": "0"})
+        case("acl-explicit-handle", 1, 0, 0, settings={"FAKE_ACL_HANDLE": "1", "FAKE_USED_MB": "0"})
         if failures:
             raise AssertionError(f"{len(failures)}/{count} memory cases failed: {failures}")
         print(f"PASS: {count} native memory cases; fake runtime, no NPU validation")

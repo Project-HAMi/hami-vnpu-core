@@ -159,7 +159,7 @@ def validate(args):
     eager = {"libruntime.so", "libascendcl.so", "libdcmi.so"}.intersection(needed)
     if eager:
         raise ValueError("unexpected eager SDK dependencies: " + ", ".join(sorted(eager)))
-    hook_exports = RUNTIME_HOOKS | ACL_HOOKS | GRAPH_HOOKS
+    hook_exports = RUNTIME_HOOKS | ACL_HOOKS | GRAPH_HOOKS | {"dlsym"}
     require_symbols(library, hook_exports, env)
     require_symbols(runtime, RUNTIME_LINK_APIS | {
         "rtCtxSetCurrent", "rtStreamCreateWithFlags",

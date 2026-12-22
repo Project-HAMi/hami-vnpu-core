@@ -157,6 +157,11 @@ warmup. Test each selected policy and resource configuration; keep those results
 separate from CI. The historical [spatial validation](spatial-policy.md) records
 its own hardware and workload scope.
 
+For torch_npu, run `python3 test/memory_info/torch_hbm.py` on an idle NPU in a
+container with the plugin's `/etc/ld.so.preload` mount, a 10 GiB HBM quota and
+the default allocator. With `LD_PRELOAD` unset, the drop in reported free memory
+must match the allocator's reservation and reverse after `empty_cache()`.
+
 ## 中文
 
 ### 构建发布库
@@ -284,6 +289,10 @@ Token 仅有仓库读取权限，不保留 checkout 凭据；fork 的首次运�
 Core 发布前，应在目标 CANN/驱动环境核对实际选卡和核心预算，验证分配与清理，
 并在完整预热后测量业务负载。验证所选策略和资源配置，将结果与 CI 分开记录。
 [已有空分验证](spatial-policy.md) 单独说明了其硬件与负载范围。
+
+验证 torch_npu 时，在空闲单卡容器内沿用插件挂载的 `/etc/ld.so.preload`，配置 10 GiB 显存配额，
+使用默认分配器并保持 `LD_PRELOAD` 未设置。运行 `python3 test/memory_info/torch_hbm.py`，
+检查可用显存减少量与分配器实际预留量一致，且 `empty_cache()` 后恢复。
 
 部署配套产物前，请参阅[调度升级与真机验证](scheduler-upgrade.md)。
 

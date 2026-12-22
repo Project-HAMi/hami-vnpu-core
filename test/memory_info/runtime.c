@@ -86,6 +86,11 @@ int aclrtMalloc(void **output, size_t size, int policy) {
     return allocate(output);
 }
 
+int aclrtMallocAlign32(void **output, size_t size, int policy) {
+    (void)size; (void)policy;
+    return allocate(output);
+}
+
 /* The fake native allocator accepts the current driver ID or its visible ordinal. */
 static int validate_malloc_config(uint64_t config) {
     if (!config) return 0;
