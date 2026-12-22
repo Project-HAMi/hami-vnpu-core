@@ -15,6 +15,17 @@ int aclrtMallocAlign32(void **out, size_t size, int policy) {
     return 42;
 }
 
+__attribute__((weak)) void *ompt_start_tool(unsigned version, const char *runtime) {
+    (void)version;
+    (void)runtime;
+    return NULL;
+}
+
+void *next_ompt_tool(void) {
+    void *volatile next = dlsym(RTLD_NEXT, "ompt_start_tool");
+    return next;
+}
+
 int local_symbol_visible(void) {
     return dlsym(RTLD_DEFAULT, "local_symbol_visible") == (void *)local_symbol_visible;
 }

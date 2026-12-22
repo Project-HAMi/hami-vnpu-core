@@ -82,6 +82,22 @@ static void *lookup_thread(void *handle) {
     return (void *)allocate;
 }
 
+/* LLVM OpenMP forwards its weak tool entry to the next shared object. */
+static void check_ompt(const char *tool) {
+    void *self = dlsym(RTLD_DEFAULT, "ompt_start_tool");
+    void *(*next)(void) = dlsym(RTLD_DEFAULT, "next_ompt_tool");
+    assert(self && next);
+    dlerror();
+    assert(!next() && dlerror());
+
+    void *later = dlopen(tool, RTLD_NOW | RTLD_GLOBAL);
+    assert(later);
+    void *expected = dlsym(later, "ompt_start_tool");
+    assert(expected && expected != self);
+    assert(next() == expected && next() == expected);
+    assert(dlclose(later) == 0);
+}
+
 static void check_lookups(const char *path, const char *other) {
     void *hook = dlsym(RTLD_DEFAULT, "aclrtMallocAlign32");
     assert(hook && dlsym(RTLD_NEXT, "aclrtMallocAlign32") == hook);
@@ -149,6 +165,11 @@ int main(int argc, char **argv) {
     assert(argc >= 2);
     check_passive();
     if (strcmp(argv[1], "idle") == 0) {
+        return 0;
+    }
+    if (strcmp(argv[1], "ompt") == 0) {
+        assert(argc == 3);
+        check_ompt(argv[2]);
         return 0;
     }
     if (strcmp(argv[1], "lookups") == 0) {

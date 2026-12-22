@@ -73,6 +73,8 @@ def main():
         acl = work / "libascendcl.so.1"
         subprocess.run(["cc", "-shared", "-fPIC", str(source / "runtime.c"),
                         "-ldl", "-o", str(acl)], check=True)
+        case("ompt-rtld-next-caller", [*isolated_probe, "ompt", str(acl)],
+             {"LD_PRELOAD": f"{library}:{backend}"})
         other = work / "libascendcl.so.fake"
         other.symlink_to(backend)
         lookup = [*isolated_probe, "lookups", str(acl), str(other)]
