@@ -592,8 +592,51 @@ mod memory_hooks {
         assert_balance(&c, 0);
     }
 
-    fn release_acl(pointer: *mut std::ffi::c_void) -> i32 {
-        crate::actual_hook::rtFree(pointer as u64) as i32
+    const ACL: crate::memory::AclAllocator<'static> = crate::memory::AclAllocator {
+        free: |p| crate::actual_hook::rtFree(p as u64) as i32,
+        charge: &|_, n| AclCharge::Bytes(n),
+    };
+
+    #[test]
+    fn concurrent_chunks_keep_one_mapping_charged_across_address_reuse() {
+        let page = 2 * 1024 * 1024;
+        let c = install(2 * page);
+        let barrier = std::sync::Barrier::new(2);
+        thread::scope(|scope| {
+            for ptr in [page, page + 4096] {
+                let c = &c;
+                let barrier = &barrier;
+                scope.spawn(move || {
+                    assert_eq!(c.check_memory_quota(4096), 0);
+                    barrier.wait();
+                    c.post_alloc_hbm(ptr, 4096, 0);
+                    assert!(c.adjust_acl_hbm(ptr, AclCharge::DeviceChunks(4096)));
+                });
+            }
+        });
+        assert_balance(&c, page);
+        let old = c.claim_hbm_free(page, AllocationKind::Virtual).unwrap();
+        assert_eq!(c.check_memory_quota(4096), 0);
+        c.post_alloc_hbm(page, 4096, 0);
+        assert!(c.adjust_acl_hbm(page, AclCharge::DeviceChunks(4096)));
+        old.finish(0);
+        c.post_free_hbm(page + 4096, 0);
+        assert_balance(&c, page);
+        c.post_free_hbm(page, 0);
+        assert_balance(&c, 0);
+    }
+
+    #[test]
+    fn acl_page_charge_respects_another_pending_reservation() {
+        let c = install(64);
+        assert_eq!(c.check_memory_quota(32), 0);
+        assert_eq!(c.check_memory_quota(32), 0);
+        c.post_alloc_hbm(0x4321, 32, 0);
+        assert!(!c.adjust_acl_hbm(0x4321, AclCharge::Bytes(48)));
+        c.post_free_hbm(0x4321, 0);
+        assert_balance(&c, 32);
+        c.post_alloc_hbm(0, 32, 207001);
+        assert_balance(&c, 0);
     }
 
     #[test]
@@ -604,7 +647,7 @@ mod memory_hooks {
             let mut outer = std::ptr::null_mut();
             let output = &raw mut outer;
             let frees = FREE_CALLS.load(Ordering::Acquire);
-            let result = crate::memory::allocate_acl(output, size, release_acl, || {
+            let result = crate::memory::allocate_acl(output, size, ACL, || {
                 assert_eq!(mem_alloc(&mut nested, size as u64, 0), 0);
                 assert_balance(&c, size as u64);
                 unsafe { *output = 0x4321 as *mut std::ffi::c_void };
@@ -630,7 +673,7 @@ mod memory_hooks {
         let c = install(64);
         let mut outer = std::ptr::null_mut();
         let mut nested = 0;
-        let result = crate::memory::allocate_acl(&mut outer, 48, release_acl, || {
+        let result = crate::memory::allocate_acl(&mut outer, 48, ACL, || {
             RESULT.store(29, Ordering::Release);
             assert_eq!(mem_alloc(&mut nested, 48, 0), 29);
             assert_balance(&c, 48);

@@ -84,6 +84,8 @@ def main():
         case("acl-unconfigured-query", 1, 6144 * mib, 8192 * mib, configured=False, device_queries=0,
              settings={"FAKE_ACL_QUERY": "1"})
         case("acl-allocation-ledger", 1, 0, 0, settings={"FAKE_TEST_ALLOCATIONS": "1", "FAKE_USED_MB": "0"})
+        for mode in ("pages", "shared-pages", "no-padding"):
+            case("acl-" + mode, 1, 0, 0, settings={"FAKE_TEST_ALLOCATIONS": mode, "FAKE_USED_MB": "0"})
         for order in ("linked-first", "handle-first", "rollback-first"):
             case("acl-" + order, 1, 0, 0, settings={"FAKE_ACL_HANDLE": order, "FAKE_USED_MB": "0"})
         if failures:

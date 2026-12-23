@@ -267,10 +267,45 @@ pub enum AllocationKind {
     Physical,
 }
 
+/// CANN exposes 4 KiB device chunks within shared 2 MiB driver mappings.
+const DEVICE_MAP_SIZE: u64 = 2 * 1024 * 1024;
+
+pub enum AclCharge {
+    Bytes(u64),
+    DeviceChunks(u64),
+}
+
+#[derive(Default)]
+struct DeviceMappings {
+    refs: HashMap<u64, u32>,
+    live_bytes: u64,
+}
+
+impl DeviceMappings {
+    fn pages(ptr: u64, size: u64) -> std::ops::RangeInclusive<u64> {
+        ptr / DEVICE_MAP_SIZE..=(ptr + (size - 1)) / DEVICE_MAP_SIZE
+    }
+
+    fn release(&mut self, ptr: u64, size: u64) -> u64 {
+        let mut refund = 0;
+        for page in Self::pages(ptr, size) {
+            let count = self.refs.get_mut(&page).unwrap();
+            *count -= 1;
+            if *count == 0 {
+                self.refs.remove(&page);
+                refund += DEVICE_MAP_SIZE;
+            }
+        }
+        self.live_bytes -= size;
+        refund
+    }
+}
+
 /// Private backing identity. Retained physical handles share one byte charge.
 #[derive(Debug)]
 struct HbmAllocationRecord {
     size: u64,
+    device_chunks: bool,
     state: Mutex<HbmAllocationState>,
 }
 
@@ -331,7 +366,17 @@ impl HbmFreeTicket {
         drop(state);
         drop(map);
         if refund {
-            self.client.refund_hbm(self.record.size);
+            let size = if self.record.device_chunks {
+                self.client
+                    .inner
+                    .device_mappings
+                    .lock()
+                    .unwrap()
+                    .release(self.handle, self.record.size)
+            } else {
+                self.record.size
+            };
+            self.client.refund_hbm(size);
         }
     }
 }
@@ -530,6 +575,7 @@ struct SchedulerClientInner {
     measurement_lifecycle: Mutex<()>,
     graph_updates: std::sync::RwLock<HashMap<StreamIdentity, GraphUpdate>>,
     hbm_handle_map: Mutex<HashMap<(AllocationKind, u64), Arc<HbmAllocationRecord>>>,
+    device_mappings: Mutex<DeviceMappings>,
     /// True for the no-op stub (no shmem / no manager). All limit checks are
     /// short-circuited so the worker never blocks on the state futex.
     is_stub: bool,
@@ -622,6 +668,7 @@ impl SchedulerClient {
                 measurement_lifecycle: Mutex::new(()),
                 graph_updates: std::sync::RwLock::new(HashMap::new()),
                 hbm_handle_map: Mutex::new(HashMap::new()),
+                device_mappings: Mutex::default(),
                 is_stub: false,
                 sched_policy,
             }),
@@ -1512,6 +1559,70 @@ impl SchedulerClient {
         RT_ERROR_NONE
     }
 
+    /// A small ACL allocation can fit an existing mapping even when no new page fits.
+    pub fn can_share_hbm_mapping(&self, size: u64) -> bool {
+        if size >= DEVICE_MAP_SIZE {
+            return false;
+        }
+        let mappings = self.inner.device_mappings.lock().unwrap();
+        let capacity = mappings.refs.len() as u64 * DEVICE_MAP_SIZE;
+        capacity.saturating_sub(mappings.live_bytes) >= size
+    }
+
+    /// Only the caller owns this virtual address until the ACL allocation returns.
+    pub fn adjust_acl_hbm(&self, ptr: u64, charge: AclCharge) -> bool {
+        if self.inner.owner_pid != std::process::id() {
+            return true;
+        }
+        let mut map = self.inner.hbm_handle_map.lock().unwrap();
+        let Some(record) = map
+            .get_mut(&(AllocationKind::Virtual, ptr))
+            .and_then(Arc::get_mut)
+        else {
+            return false;
+        };
+        if record.device_chunks {
+            return true;
+        }
+        let reserved = record.size;
+        match charge {
+            AclCharge::Bytes(size) => {
+                if size <= reserved {
+                    return true;
+                }
+                if self.check_memory_quota(size - reserved) != RT_ERROR_NONE {
+                    return false;
+                }
+                record.size = size;
+            }
+            AclCharge::DeviceChunks(size) => {
+                if size == 0 || ptr.checked_add(size - 1).is_none() {
+                    return false;
+                }
+                let mut pages = self.inner.device_mappings.lock().unwrap();
+                let range = DeviceMappings::pages(ptr, size);
+                let cost = range
+                    .clone()
+                    .filter(|p| !pages.refs.contains_key(p))
+                    .count() as u64
+                    * DEVICE_MAP_SIZE;
+                if cost > reserved && self.check_memory_quota(cost - reserved) != RT_ERROR_NONE {
+                    return false;
+                }
+                for page in range {
+                    *pages.refs.entry(page).or_default() += 1;
+                }
+                pages.live_bytes += size;
+                record.size = size;
+                record.device_chunks = true;
+                if cost < reserved {
+                    self.refund_hbm(reserved - cost);
+                }
+            }
+        }
+        true
+    }
+
     pub fn post_alloc_hbm(&self, p: u64, size: u64, rts_return: u64) {
         self.post_alloc_hbm_kind(p, size, rts_return, AllocationKind::Virtual);
     }
@@ -1530,6 +1641,7 @@ impl SchedulerClient {
                 .map_or(0, |scopes| scopes.active.len() as u64);
             let record = Arc::new(HbmAllocationRecord {
                 size,
+                device_chunks: false,
                 state: Mutex::new(HbmAllocationState {
                     live_refs: 1,
                     pending_free: 0,
@@ -1670,6 +1782,7 @@ impl SchedulerClient {
                 measurement_lifecycle: Mutex::new(()),
                 graph_updates: std::sync::RwLock::new(HashMap::new()),
                 hbm_handle_map: Mutex::new(HashMap::new()),
+                device_mappings: Mutex::default(),
                 is_stub: true,
                 sched_policy: SchedPolicy::Dynamic,
             }),
@@ -1748,6 +1861,7 @@ mod tests {
                 measurement_lifecycle: Mutex::new(()),
                 graph_updates: std::sync::RwLock::new(HashMap::new()),
                 hbm_handle_map: Mutex::new(HashMap::new()),
+                device_mappings: Mutex::default(),
                 is_stub: false,
                 sched_policy: SchedPolicy::Dynamic,
             }),
