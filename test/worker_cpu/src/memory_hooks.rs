@@ -592,6 +592,59 @@ mod memory_hooks {
         assert_balance(&c, 0);
     }
 
+    unsafe extern "C" fn release_acl(pointer: *mut std::ffi::c_void) -> i32 {
+        crate::actual_hook::rtFree(pointer as u64) as i32
+    }
+
+    #[test]
+    fn acl_distinct_same_size_outputs_charge_separately_or_roll_back_outer() {
+        let c = install(64);
+        for size in [32, 48] {
+            let mut nested = 0;
+            let mut outer = std::ptr::null_mut();
+            let output = &raw mut outer;
+            let frees = FREE_CALLS.load(Ordering::Acquire);
+            let result = crate::memory::allocate_acl(output, size, release_acl, || {
+                assert_eq!(mem_alloc(&mut nested, size as u64, 0), 0);
+                assert_balance(&c, size as u64);
+                unsafe { *output = 0x4321 as *mut std::ffi::c_void };
+                0
+            });
+            if size == 32 {
+                assert_eq!(result, 0);
+                assert_balance(&c, 64);
+                assert_eq!(crate::actual_hook::rtFree(outer as u64), 0);
+            } else {
+                assert_eq!(result, 207001);
+                assert!(outer.is_null());
+            }
+            assert_eq!(FREE_CALLS.load(Ordering::Acquire), frees + 1);
+            assert_balance(&c, size as u64);
+            assert_eq!(crate::actual_hook::rtFree(nested), 0);
+            assert_balance(&c, 0);
+        }
+    }
+
+    #[test]
+    fn acl_retry_keeps_the_reservation_and_outer_failure_preserves_the_live_handle() {
+        let c = install(64);
+        let mut outer = std::ptr::null_mut();
+        let mut nested = 0;
+        let result = crate::memory::allocate_acl(&mut outer, 48, release_acl, || {
+            RESULT.store(29, Ordering::Release);
+            assert_eq!(mem_alloc(&mut nested, 48, 0), 29);
+            assert_balance(&c, 48);
+            RESULT.store(0, Ordering::Release);
+            assert_eq!(mem_alloc(&mut nested, 48, 0), 0);
+            37
+        });
+        assert_eq!(result, 37);
+        assert!(outer.is_null());
+        assert_balance(&c, 48);
+        assert_eq!(crate::actual_hook::rtFree(nested), 0);
+        assert_balance(&c, 0);
+    }
+
     #[test]
     fn nested_allocation_with_distinct_output_must_obey_shared_quota() {
         let c = install(48);

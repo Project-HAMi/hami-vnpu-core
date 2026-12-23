@@ -69,7 +69,7 @@ macro_rules! virtual_allocators {
     ($($name:ident),+ $(,)?) => {
         $(
             acl_hook!($name(output: *mut *mut c_void, size: usize, policy: i32) |native| {
-                memory::allocate_virtual(output as u64, size as u64, false, native) as i32
+                memory::allocate_acl(output, size, aclrtFree::invoke::<EXPLICIT>, native)
             });
         )+
     };
@@ -84,7 +84,7 @@ macro_rules! configured_allocators {
                 if output.is_null() || size == 0 || !limiter::config::vnpu_configuration_requested() {
                     return native() as i32;
                 }
-                memory::allocate_virtual(output as u64, size as u64, false, native) as i32
+                memory::allocate_acl(output, size, aclrtFree::invoke::<EXPLICIT>, native)
             });
         )+
     };

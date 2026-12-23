@@ -16,6 +16,7 @@
 extern uint64_t rtMemGetInfoEx(uint64_t, size_t *, size_t *);
 extern int aclrtGetMemInfo(int, size_t *, size_t *);
 extern int aclrtMalloc(void **, size_t, int);
+extern int aclrtMallocCached(void **, size_t, int);
 extern int aclrtMallocWithCfg(void **, size_t, int, void *);
 extern int aclrtMallocForTaskScheduler(void **, size_t, int, void *);
 extern int aclrtMallocPhysical(void **, size_t, const void *, uint64_t);
@@ -88,6 +89,21 @@ static void expect_free(size_t mib) {
     assert(free == mib * MIB && total == 4096 * MIB);
 }
 
+static void test_acl_delegation(int (*allocate)(void **, size_t, int), int (*release)(void *)) {
+    void *ptr = NULL;
+    fake_fail_alloc(456);
+    assert(allocate(&ptr, 512 * MIB, 0) == 456 && !ptr);
+    expect_free(3968);
+    assert(allocate(&ptr, 512 * MIB, 0) == 0);
+    expect_free(3456);
+    assert(release(ptr) == 0);
+    expect_free(3968);
+    assert(allocate(&ptr, 2304 * MIB, 0) == 0);
+    expect_free(1664);
+    assert(release(ptr) == 0);
+    expect_free(3968);
+}
+
 static void test_acl_handle(int linked_first) {
     if (linked_first) expect_free(3968);
     void *acl = dlopen("libascendcl.so", RTLD_NOW | RTLD_LOCAL);
@@ -118,6 +134,9 @@ static void test_acl_handle(int linked_first) {
     fail_alloc(456);
     assert(allocate(&ptr, 512 * MIB, 0) == 456);
     expect_free(3968);
+    int (*cached)(void **, size_t, int) = dlsym(acl, "aclrtMallocCached");
+    assert(cached);
+    test_acl_delegation(cached, release);
     assert(dlclose(acl) == 0);
 }
 
@@ -163,6 +182,7 @@ static void test_allocations(void) {
     assert(aclrtMalloc(&denied, 3072 * MIB, 0) == 456);
     expect_free(3968);
 
+    test_acl_delegation(aclrtMallocCached, aclrtFree);
     test_configured_allocations();
 
     struct { uint32_t kind, allocation, attr, device, location; uint64_t reserve; } port = {

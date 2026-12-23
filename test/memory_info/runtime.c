@@ -114,6 +114,13 @@ uint64_t rtMemAlloc(uint64_t output, uint64_t size, uint32_t policy,
     return (uint64_t)allocate((void **)(uintptr_t)output);
 }
 
+int aclrtMallocCached(void **output, size_t size, int policy) {
+    void *tmp = NULL;
+    int result = (int)rtMemAlloc((uintptr_t)&tmp, size, (uint32_t)policy, 0, 0);
+    if (!result) *output = tmp;
+    return result;
+}
+
 int aclrtMallocWithCfg(void **output, size_t size, int policy, void *config) {
     return (int)rtMemAlloc((uintptr_t)output, size, (uint32_t)policy, 0, (uintptr_t)config);
 }
