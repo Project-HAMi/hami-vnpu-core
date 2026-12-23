@@ -6,6 +6,7 @@ CANN and per-card accounting state are controlled fixtures; no NPU is required.
 import os
 from pathlib import Path
 import platform
+import shutil
 import subprocess
 import sys
 import tempfile
@@ -21,9 +22,9 @@ def main():
         root = Path(directory)
         subprocess.run(["cc", "-std=c11", "-Wall", "-Wextra", "-Werror", "-shared", "-fPIC",
                         str(source / "runtime.c"), "-o", str(root / "libruntime.so")], check=True, timeout=60)
-        (root / "libascendcl.so").symlink_to("libruntime.so")
+        shutil.copyfile(root / "libruntime.so", root / "libascendcl.so")
         subprocess.run(["cc", "-std=c11", "-Wall", "-Wextra", "-Werror",
-                        str(source / "probe.c"), "-L" + str(root), "-lruntime",
+                        str(source / "probe.c"), "-L" + str(root), "-lruntime", "-ldl",
                         "-o", str(root / "probe")], check=True, timeout=60)
         clean = {k: v for k, v in os.environ.items()
                  if not k.startswith(("NPU_", "FAKE_"))
@@ -83,6 +84,8 @@ def main():
         case("acl-unconfigured-query", 1, 6144 * mib, 8192 * mib, configured=False, device_queries=0,
              settings={"FAKE_ACL_QUERY": "1"})
         case("acl-allocation-ledger", 1, 0, 0, settings={"FAKE_TEST_ALLOCATIONS": "1", "FAKE_USED_MB": "0"})
+        for order in ("linked-first", "handle-first", "rollback-first"):
+            case("acl-" + order, 1, 0, 0, settings={"FAKE_ACL_HANDLE": order, "FAKE_USED_MB": "0"})
         if failures:
             raise AssertionError(f"{len(failures)}/{count} memory cases failed: {failures}")
         print(f"PASS: {count} native memory cases; fake runtime, no NPU validation")

@@ -70,6 +70,19 @@ def main():
             ]:
                 case(label + "-" + name, command, settings)
         case("missing-optional-runtime", [*isolated_probe, "missing"])
+        acl = work / "libascendcl.so.1"
+        subprocess.run(["cc", "-shared", "-fPIC", str(source / "runtime.c"),
+                        "-ldl", "-o", str(acl)], check=True)
+        case("ompt-rtld-next-caller", [*isolated_probe, "ompt", str(acl)],
+             {"LD_PRELOAD": f"{library}:{backend}"})
+        other = work / "libascendcl.so.fake"
+        other.symlink_to(backend)
+        lookup = [*isolated_probe, "lookups", str(acl), str(other)]
+        case("unconfigured-handle-lookups", lookup)
+        case("explicit-handle-scope-and-lifetime", lookup, {
+            "NPU_GLOBAL_SHM_PATH": str(work / "global.shm"),
+            "NPU_LOCAL_SHM_PATH": str(work / "local.shm"),
+        })
         for visibility in ("global", "local"):
             case("retry-after-" + visibility + "-dlopen-and-close",
                  [*isolated_probe, "late", visibility, str(backend)])

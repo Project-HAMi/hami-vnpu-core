@@ -214,12 +214,17 @@ macro_rules! passthrough {
     };
     ($name:expr, ($($sig:tt)*) -> $ret:ty, $fallback:expr; $($arg:expr),*) => {
         {
-            type Real = unsafe extern "C" fn($($sig)*) -> $ret;
             static REAL: ::std::sync::atomic::AtomicPtr<libc::c_void> =
                 ::std::sync::atomic::AtomicPtr::new(::std::ptr::null_mut());
+            passthrough!(@cached &REAL, $name, ($($sig)*) -> $ret, $fallback; $($arg),*)
+        }
+    };
+    (@cached $cache:expr, $name:expr, ($($sig:tt)*) -> $ret:ty, $fallback:expr; $($arg:expr),*) => {
+        {
+            type Real = unsafe extern "C" fn($($sig)*) -> $ret;
             let name = ::std::ffi::CStr::from_bytes_with_nul(concat!($name, "\0").as_bytes())
                 .expect("static hook symbol");
-            match limiter::dynamic::resolve_sdk_symbol(&REAL, name) {
+            match limiter::dynamic::resolve_sdk_symbol($cache, name) {
                 Some(address) => {
                     let real: Real = unsafe { ::std::mem::transmute(address) };
                     unsafe { real($($arg),*) }
@@ -230,6 +235,12 @@ macro_rules! passthrough {
     };
 }
 
+#[cfg(all(
+    target_os = "linux",
+    target_env = "gnu",
+    any(target_arch = "aarch64", target_arch = "x86_64")
+))]
+mod dlsym;
 mod hook;
 mod host_args;
 mod memory;

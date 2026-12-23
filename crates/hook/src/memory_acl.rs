@@ -1,23 +1,88 @@
 //! Memory entry points for AscendCL runtimes that dispatch directly to the ACL implementation.
 
 use std::ffi::c_void;
+use std::sync::atomic::AtomicPtr;
 
 use limiter::worker::AllocationKind;
 
 use crate::memory;
 
+/// Linked calls and an explicit AscendCL handle can resolve to different SDK libraries.
+macro_rules! acl_hook {
+    ($name:ident($($arg:ident: $ty:ty),+ $(,)?) |$native:ident| $body:block) => {
+        #[unsafe(no_mangle)]
+        /// # Safety
+        /// The arguments must satisfy the corresponding native AscendCL contract.
+        pub unsafe extern "C" fn $name($($arg: $ty),+) -> i32 {
+            unsafe { $name::invoke::<false>($($arg),+) }
+        }
+
+        #[allow(non_snake_case)]
+        mod $name {
+            use super::*;
+
+            static LINKED: AtomicPtr<c_void> = AtomicPtr::new(std::ptr::null_mut());
+            pub(super) static HANDLE: AtomicPtr<c_void> = AtomicPtr::new(std::ptr::null_mut());
+
+            pub(super) unsafe extern "C" fn invoke<const EXPLICIT: bool>($($arg: $ty),+) -> i32 {
+                let cache = if EXPLICIT { &HANDLE } else { &LINKED };
+                let $native = || {
+                    passthrough!(@cached cache, stringify!($name), ($($ty),+) -> i32, -1; $($arg),+) as u64
+                };
+                $body
+            }
+        }
+    };
+}
+
+macro_rules! memory_symbols {
+    ($($name:ident),+ $(,)?) => {
+        #[cfg(all(target_os = "linux", target_env = "gnu", any(target_arch = "aarch64", target_arch = "x86_64")))]
+        pub(crate) fn binding(name: &[u8]) -> Option<crate::dlsym::Binding> {
+            $(if name == stringify!($name).as_bytes() {
+                return Some(crate::dlsym::Binding {
+                    linked: $name as *mut c_void,
+                    explicit: $name::invoke::<true> as *mut c_void,
+                    cache: &$name::HANDLE,
+                });
+            })+
+            None
+        }
+    };
+}
+
+memory_symbols!(
+    aclrtMalloc,
+    aclrtMallocAlign32,
+    aclrtMallocCached,
+    aclrtMallocWithCfg,
+    aclrtMallocForTaskScheduler,
+    aclrtMallocPhysical,
+    aclrtFree,
+    aclrtFreeWithDevSync,
+    aclrtFreePhysical,
+    aclrtMemRetainAllocationHandle,
+    aclrtGetMemInfo,
+);
+
+/// An explicit allocator may need rollback before the application looks up aclrtFree.
+fn rollback<const EXPLICIT: bool>(allocator: &AtomicPtr<c_void>, pointer: *mut c_void) -> i32 {
+    if !EXPLICIT {
+        return unsafe { aclrtFree(pointer) };
+    }
+    let Some(address) = limiter::dynamic::provider_symbol(allocator, c"aclrtFree") else {
+        return -1;
+    };
+    let free: unsafe extern "C" fn(*mut c_void) -> i32 = unsafe { std::mem::transmute(address) };
+    unsafe { free(pointer) }
+}
+
 macro_rules! virtual_allocators {
     ($($name:ident),+ $(,)?) => {
         $(
-            #[unsafe(no_mangle)]
-            /// # Safety
-            /// The arguments must satisfy the native AscendCL allocation contract.
-            pub unsafe extern "C" fn $name(output: *mut *mut c_void, size: usize, policy: i32) -> i32 {
-                memory::allocate_virtual(output as u64, size as u64, false, || {
-                    passthrough!(stringify!($name), (*mut *mut c_void, usize, i32) -> i32, output, size, policy)
-                        as u64
-                }) as i32
-            }
+            acl_hook!($name(output: *mut *mut c_void, size: usize, policy: i32) |native| {
+                memory::allocate_acl(output, size, |p| rollback::<EXPLICIT>(&HANDLE, p), native)
+            });
         )+
     };
 }
@@ -27,27 +92,12 @@ virtual_allocators!(aclrtMalloc, aclrtMallocAlign32, aclrtMallocCached);
 macro_rules! configured_allocators {
     ($($name:ident),+ $(,)?) => {
         $(
-            #[unsafe(no_mangle)]
-            /// # Safety
-            /// The output and configuration must satisfy the native AscendCL allocation contract.
-            pub unsafe extern "C" fn $name(
-                output: *mut *mut c_void,
-                size: usize,
-                policy: i32,
-                config: *mut c_void,
-            ) -> i32 {
-                let native = || {
-                    passthrough!(
-                        stringify!($name),
-                        (*mut *mut c_void, usize, i32, *mut c_void) -> i32,
-                        output, size, policy, config
-                    ) as u64
-                };
+            acl_hook!($name(output: *mut *mut c_void, size: usize, policy: i32, config: *mut c_void) |native| {
                 if output.is_null() || size == 0 || !limiter::config::vnpu_configuration_requested() {
                     return native() as i32;
                 }
-                memory::allocate_virtual(output as u64, size as u64, false, native) as i32
-            }
+                memory::allocate_acl(output, size, |p| rollback::<EXPLICIT>(&HANDLE, p), native)
+            });
         )+
     };
 }
@@ -66,22 +116,12 @@ struct PhysicalMemProp {
 
 const ACL_MEM_LOCATION_TYPE_DEVICE: i32 = 1;
 
-#[unsafe(no_mangle)]
-/// # Safety
-/// The handle and properties must satisfy the native AscendCL physical allocation contract.
-pub unsafe extern "C" fn aclrtMallocPhysical(
+acl_hook!(aclrtMallocPhysical(
     handle: *mut *mut c_void,
     size: usize,
     prop: *const c_void,
     flags: u64,
-) -> i32 {
-    let native = || {
-        passthrough!(
-            "aclrtMallocPhysical",
-            (*mut *mut c_void, usize, *const c_void, u64) -> i32,
-            handle, size, prop, flags
-        ) as u64
-    };
+) |native| {
     if handle.is_null()
         || size == 0
         || prop.is_null()
@@ -109,47 +149,24 @@ pub unsafe extern "C" fn aclrtMallocPhysical(
         false,
         native,
     ) as i32
-}
+});
 
 macro_rules! free_wrappers {
     ($($name:ident => $kind:ident),+ $(,)?) => {
         $(
-            #[unsafe(no_mangle)]
-            /// # Safety
-            /// The handle must satisfy the native AscendCL free contract.
-            pub unsafe extern "C" fn $name(handle: *mut c_void) -> i32 {
-                memory::free_with_accounting(handle as u64, AllocationKind::$kind, || {
-                    passthrough!(stringify!($name), (*mut c_void) -> i32, handle) as u64
-                }) as i32
-            }
+            acl_hook!($name(handle: *mut c_void) |native| {
+                memory::free_with_accounting(handle as u64, AllocationKind::$kind, native) as i32
+            });
         )+
     };
 }
 
 free_wrappers!(aclrtFree => Virtual, aclrtFreeWithDevSync => Virtual, aclrtFreePhysical => Physical);
 
-#[unsafe(no_mangle)]
-/// # Safety
-/// The pointers must satisfy the native AscendCL retain contract.
-pub unsafe extern "C" fn aclrtMemRetainAllocationHandle(
-    address: *mut c_void,
-    handle: *mut *mut c_void,
-) -> i32 {
-    memory::retain_with_accounting(handle as u64, || {
-        passthrough!(
-            "aclrtMemRetainAllocationHandle", (*mut c_void, *mut *mut c_void) -> i32, address, handle
-        ) as u64
-    }) as i32
-}
+acl_hook!(aclrtMemRetainAllocationHandle(address: *mut c_void, handle: *mut *mut c_void) |native| {
+    memory::retain_with_accounting(handle as u64, native) as i32
+});
 
-#[unsafe(no_mangle)]
-/// # Safety
-/// The output pointers must satisfy the native AscendCL query contract.
-pub unsafe extern "C" fn aclrtGetMemInfo(attr: i32, free: *mut usize, total: *mut usize) -> i32 {
-    let native = || {
-        passthrough!("aclrtGetMemInfo", (i32, *mut usize, *mut usize) -> i32, attr, free, total)
-            as u64
-    };
-    let result = unsafe { memory::query_hbm(free, total, native) };
-    result as i32
-}
+acl_hook!(aclrtGetMemInfo(attr: i32, free: *mut usize, total: *mut usize) |native| {
+    unsafe { memory::query_hbm(free, total, native) as i32 }
+});

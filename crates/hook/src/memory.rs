@@ -1,6 +1,7 @@
 //! Shared accounting for virtual device allocation entry points.
 
 use std::cell::Cell;
+use std::ffi::c_void;
 
 use limiter::externed_api::{
     RT_ERROR_MEMORY_ALLOCATION, RT_ERROR_NONE, rtGetDevice, rtGetDevicePhyIdByIndex,
@@ -9,12 +10,22 @@ use limiter::worker::{AllocationKind, SchedulerClient};
 
 const MAX_NATIVE_DEPTH: usize = 32;
 
+type AclFree = fn(*mut c_void) -> i32;
+
+/// One same-card runtime allocation may use the enclosing ACL reservation.
+#[derive(Clone, Copy)]
+struct AclReservation {
+    client: &'static SchedulerClient,
+    size: u64,
+}
+
 #[derive(Clone, Copy)]
 struct State {
     pid: u32,
     initializing: bool,
     depth: usize,
     outputs: [u64; MAX_NATIVE_DEPTH],
+    acl_reservation: Option<AclReservation>,
 }
 
 impl State {
@@ -24,6 +35,7 @@ impl State {
             initializing: false,
             depth: 0,
             outputs: [0; MAX_NATIVE_DEPTH],
+            acl_reservation: None,
         }
     }
 }
@@ -108,9 +120,27 @@ pub(crate) fn allocate_virtual(
         size,
         AllocationKind::Virtual,
         legacy_malloc,
+        None,
         crate::npu_limiter,
         native,
     )
+}
+
+pub(crate) fn allocate_acl(
+    output: *mut *mut c_void,
+    size: usize,
+    free: AclFree,
+    native: impl FnOnce() -> u64,
+) -> i32 {
+    allocate(
+        output as u64,
+        size as u64,
+        AllocationKind::Virtual,
+        false,
+        Some(free),
+        crate::npu_limiter,
+        native,
+    ) as i32
 }
 
 pub(crate) fn allocate_on_device(
@@ -126,57 +156,99 @@ pub(crate) fn allocate_on_device(
         size,
         kind,
         legacy_malloc,
+        None,
         || crate::npu_limiter_for_device(device),
         native,
     )
 }
 
+/// A successful delegate owns the reservation even if ACL later returns an error.
+fn invoke_reserved(
+    mut caller: State,
+    output: u64,
+    reservation: Option<AclReservation>,
+    borrowed: bool,
+    native: impl FnOnce() -> u64,
+) -> (u64, bool) {
+    if reservation.is_none() && caller.acl_reservation.is_none() {
+        return (invoke(output, native), false);
+    }
+    STATE.set(State {
+        acl_reservation: reservation,
+        ..caller
+    });
+    let result = invoke(output, native);
+    let after = state();
+    if after.pid != caller.pid {
+        return (result, false);
+    }
+    let transferred = reservation.is_some() && after.acl_reservation.is_none();
+    if borrowed && (result == RT_ERROR_NONE || transferred) {
+        caller.acl_reservation = None;
+    }
+    STATE.set(caller);
+    (result, transferred)
+}
+
+/// Output slots can differ when ACL copies the device pointer from a temporary.
 fn allocate(
     output: u64,
     size: u64,
     kind: AllocationKind,
     legacy_malloc: bool,
+    acl_free: Option<AclFree>,
     get_client: impl FnOnce() -> &'static SchedulerClient,
     native: impl FnOnce() -> u64,
 ) -> u64 {
     let current = state();
-    if current.initializing || current.outputs[..current.depth].contains(&output) {
-        // Cached/configured allocators may delegate to another exported entry
-        // point with the same output pointer. Only that outer allocation owns
-        // the reservation. A nested allocation to another output is independent.
-        return invoke(output, native);
-    }
-    if output == 0 || size == 0 {
-        // Keep native validation without dereferencing an invalid output or
-        // starting a device client for an invalid/empty allocation.
+    if current.initializing
+        || output == 0
+        || size == 0
+        || current.outputs[..current.depth].contains(&output)
+    {
         return invoke(output, native);
     }
     let client = {
-        // Runtime resources created while initializing this client can reenter
-        // an allocation hook; do not recursively enter its OnceLock.
         let _initializing = Initializing::enter();
         get_client()
     };
     if !client.is_hbm_limited() {
         return invoke(output, native);
     }
-    if client.check_memory_quota(size) != RT_ERROR_NONE {
+    let borrowed = kind == AllocationKind::Virtual
+        && current
+            .acl_reservation
+            .is_some_and(|r| std::ptr::eq(r.client, client) && r.size == size);
+    if !borrowed && client.check_memory_quota(size) != RT_ERROR_NONE {
         return RT_ERROR_MEMORY_ALLOCATION;
     }
-    let result = invoke(output, native);
-    if result == RT_ERROR_NONE {
-        // The successful runtime allocation published its pointer at output.
-        let pointer = unsafe { std::ptr::read_unaligned(output as *const u64) };
-        client.post_alloc_hbm_kind(pointer, size, result, kind);
-    } else {
+    let reservation = acl_free.map(|_| AclReservation { client, size });
+    let (result, transferred) = invoke_reserved(current, output, reservation, borrowed, native);
+    if result != RT_ERROR_NONE {
+        if borrowed || transferred {
+            return result;
+        }
         client.post_alloc_hbm_kind(0, size, result, kind);
-        if legacy_malloc {
-            // Preserve rtMalloc's existing error translation only after its
-            // own quota reservation. Native aliases and unlimited calls return
-            // above, so their native errors remain untouched.
+        return if legacy_malloc {
+            RT_ERROR_MEMORY_ALLOCATION
+        } else {
+            result
+        };
+    }
+    let pointer = unsafe { std::ptr::read_unaligned(output as *const u64) };
+    if let Some(free) = acl_free.filter(|_| transferred) {
+        if client.owns_hbm_handle(pointer) {
+            return result;
+        }
+        if client.check_memory_quota(size) != RT_ERROR_NONE {
+            if free(pointer as *mut c_void) != 0 {
+                crate::spatial::fatal("cannot release over-quota ACL allocation");
+            }
+            unsafe { std::ptr::write_unaligned(output as *mut u64, 0) };
             return RT_ERROR_MEMORY_ALLOCATION;
         }
     }
+    client.post_alloc_hbm_kind(pointer, size, result, kind);
     result
 }
 
