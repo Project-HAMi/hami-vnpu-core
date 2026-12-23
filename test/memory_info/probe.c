@@ -104,10 +104,31 @@ static void test_acl_delegation(int (*allocate)(void **, size_t, int), int (*rel
     expect_free(3968);
 }
 
-static void test_acl_handle(int linked_first) {
+static void test_acl_rollback(void *acl) {
+    int (*cached)(void **, size_t, int) = dlsym(acl, "aclrtMallocCached");
+    void (*scratch_output)(void **) = dlsym(acl, "fake_scratch_output");
+    assert(cached && scratch_output);
+    void *scratch = NULL, *outer = NULL;
+    scratch_output(&scratch);
+    assert(cached(&outer, 2304 * MIB, 0) == 207001);
+    scratch_output(NULL);
+    assert(scratch && !outer);
+    expect_free(1664);
+    int (*release)(void *) = dlsym(acl, "aclrtFree");
+    assert(release && release(scratch) == 0);
+    expect_free(3968);
+}
+
+static void test_acl_handle(const char *order) {
+    int linked_first = !strcmp(order, "linked-first");
     if (linked_first) expect_free(3968);
     void *acl = dlopen("libascendcl.so", RTLD_NOW | RTLD_LOCAL);
     assert(acl);
+    if (!strcmp(order, "rollback-first")) {
+        test_acl_rollback(acl);
+        assert(dlclose(acl) == 0);
+        return;
+    }
     int (*allocate)(void **, size_t, int) = dlsym(acl, "aclrtMallocAlign32");
     int (*release)(void *) = dlsym(acl, "aclrtFree");
     int (*query)(int, size_t *, size_t *) = dlsym(acl, "aclrtGetMemInfo");
@@ -219,7 +240,7 @@ int main(int argc, char **argv) {
         domain(local, 3, quota, allocations ? 0 : 2048 * MIB);
     }
     if (getenv("FAKE_ACL_HANDLE")) {
-        test_acl_handle(!strcmp(getenv("FAKE_ACL_HANDLE"), "linked-first"));
+        test_acl_handle(getenv("FAKE_ACL_HANDLE"));
         return 0;
     }
     if (allocations) {

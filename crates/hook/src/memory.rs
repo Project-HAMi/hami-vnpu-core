@@ -10,7 +10,7 @@ use limiter::worker::{AllocationKind, SchedulerClient};
 
 const MAX_NATIVE_DEPTH: usize = 32;
 
-type AclFree = unsafe extern "C" fn(*mut c_void) -> i32;
+type AclFree = fn(*mut c_void) -> i32;
 
 /// One same-card runtime allocation may use the enclosing ACL reservation.
 #[derive(Clone, Copy)]
@@ -241,7 +241,7 @@ fn allocate(
             return result;
         }
         if client.check_memory_quota(size) != RT_ERROR_NONE {
-            if unsafe { free(pointer as *mut c_void) } != 0 {
+            if free(pointer as *mut c_void) != 0 {
                 crate::spatial::fatal("cannot release over-quota ACL allocation");
             }
             unsafe { std::ptr::write_unaligned(output as *mut u64, 0) };

@@ -592,7 +592,7 @@ mod memory_hooks {
         assert_balance(&c, 0);
     }
 
-    unsafe extern "C" fn release_acl(pointer: *mut std::ffi::c_void) -> i32 {
+    fn release_acl(pointer: *mut std::ffi::c_void) -> i32 {
         crate::actual_hook::rtFree(pointer as u64) as i32
     }
 

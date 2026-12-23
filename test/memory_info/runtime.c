@@ -59,8 +59,10 @@ int aclrtGetMemInfo(int kind, size_t *free, size_t *total) {
 
 static unsigned allocations;
 static int next_alloc_error, next_free_error, physical_alias;
+static void **scratch_output;
 
 unsigned fake_allocations(void) { return allocations; }
+void fake_scratch_output(void **output) { scratch_output = output; }
 void fake_fail_alloc(int error) { next_alloc_error = error; }
 void fake_fail_free(int error) { next_free_error = error; }
 void fake_physical_alias(int enabled) { physical_alias = enabled; }
@@ -117,8 +119,14 @@ uint64_t rtMemAlloc(uint64_t output, uint64_t size, uint32_t policy,
 int aclrtMallocCached(void **output, size_t size, int policy) {
     void *tmp = NULL;
     int result = (int)rtMemAlloc((uintptr_t)&tmp, size, (uint32_t)policy, 0, 0);
-    if (!result) *output = tmp;
-    return result;
+    if (result) return result;
+    if (scratch_output) {
+        *scratch_output = tmp;
+        *output = &scratch_output;
+    } else {
+        *output = tmp;
+    }
+    return 0;
 }
 
 int aclrtMallocWithCfg(void **output, size_t size, int policy, void *config) {

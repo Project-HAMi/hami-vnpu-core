@@ -65,11 +65,23 @@ memory_symbols!(
     aclrtGetMemInfo,
 );
 
+/// An explicit allocator may need rollback before the application looks up aclrtFree.
+fn rollback<const EXPLICIT: bool>(allocator: &AtomicPtr<c_void>, pointer: *mut c_void) -> i32 {
+    if !EXPLICIT {
+        return unsafe { aclrtFree(pointer) };
+    }
+    let Some(address) = limiter::dynamic::provider_symbol(allocator, c"aclrtFree") else {
+        return -1;
+    };
+    let free: unsafe extern "C" fn(*mut c_void) -> i32 = unsafe { std::mem::transmute(address) };
+    unsafe { free(pointer) }
+}
+
 macro_rules! virtual_allocators {
     ($($name:ident),+ $(,)?) => {
         $(
             acl_hook!($name(output: *mut *mut c_void, size: usize, policy: i32) |native| {
-                memory::allocate_acl(output, size, aclrtFree::invoke::<EXPLICIT>, native)
+                memory::allocate_acl(output, size, |p| rollback::<EXPLICIT>(&HANDLE, p), native)
             });
         )+
     };
@@ -84,7 +96,7 @@ macro_rules! configured_allocators {
                 if output.is_null() || size == 0 || !limiter::config::vnpu_configuration_requested() {
                     return native() as i32;
                 }
-                memory::allocate_acl(output, size, aclrtFree::invoke::<EXPLICIT>, native)
+                memory::allocate_acl(output, size, |p| rollback::<EXPLICIT>(&HANDLE, p), native)
             });
         )+
     };

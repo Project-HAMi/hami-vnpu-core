@@ -115,6 +115,17 @@ fn retain_symbol_library(address: *mut c_void) -> *mut c_void {
     }
 }
 
+/// Resolve a companion entry point in the library pinned by an existing SDK binding.
+pub fn provider_symbol(binding: &AtomicPtr<c_void>, name: &CStr) -> Option<*mut c_void> {
+    let handle = retain_symbol_library(binding.load(Ordering::Acquire));
+    if handle.is_null() {
+        return None;
+    }
+    let address = unsafe { native_dlsym()(handle, name.as_ptr()) };
+    unsafe { libc::dlclose(handle) };
+    (!address.is_null()).then_some(address)
+}
+
 fn cached_symbol(
     cache: &AtomicPtr<c_void>,
     resolve: impl FnOnce() -> Option<*mut c_void>,
