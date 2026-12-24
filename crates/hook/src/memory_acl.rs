@@ -165,11 +165,13 @@ macro_rules! allocate {
     ($output:expr, $size:expr, $padded:expr, $native:expr) => {{
         static ATTRIBUTES: [AtomicPtr<c_void>; 2] =
             [const { AtomicPtr::new(std::ptr::null_mut()) }; 2];
-        let binding = if EXPLICIT { &HANDLE } else { &LINKED };
-        let attrs = &ATTRIBUTES[EXPLICIT as usize];
         let allocator = AclAllocator {
             free: |p| rollback::<EXPLICIT>(&HANDLE, p),
-            charge: &|p, n| charge(binding, attrs, p, n, $padded),
+            charge: |p, n, padded| {
+                let binding = if EXPLICIT { &HANDLE } else { &LINKED };
+                charge(binding, &ATTRIBUTES[EXPLICIT as usize], p, n, padded)
+            },
+            padded: $padded,
         };
         memory::allocate_acl($output, $size, allocator, $native)
     }};

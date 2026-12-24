@@ -154,6 +154,51 @@ static void test_shared_pages(void) {
     expect_free(3968);
 }
 
+static void test_shared_delegation(void) {
+    void *other, *first;
+    fake_page_size(2 * MIB);
+    assert(aclrtMallocAlign32(&other, 4094 * MIB, 0) == 0);
+    fake_page_size(4096);
+    fake_address(8192 * MIB);
+    assert(aclrtMallocAlign32(&first, MIB, 2) == 0);
+    void *tail = first;
+    fake_address(8194 * MIB);
+    assert(aclrtMallocCached(&tail, 4096, 2) == 207001 && !tail);
+    assert(fake_releases() == 1);
+    fake_address(8193 * MIB);
+    assert(aclrtMallocCached(&tail, 4096, 2) == 0 && tail);
+    assert(aclrtFree(other) == 0);
+    assert(aclrtFree(first) == 0);
+    expect_free(3966);
+    assert(aclrtFree(tail) == 0);
+    expect_free(3968);
+}
+
+static void test_shared_span(int gap) {
+    void *other, *first, *last = NULL, *middle = NULL;
+    fake_page_size(2 * MIB);
+    assert(aclrtMallocAlign32(&other, 4092 * MIB, 0) == 0);
+    fake_page_size(4096);
+    fake_address(8192 * MIB);
+    assert(aclrtMallocAlign32(&first, MIB, 2) == 0);
+    if (gap) {
+        fake_address(8195 * MIB);
+        assert(aclrtMallocAlign32(&last, MIB, 2) == 0);
+    }
+    size_t size = (gap ? 2 : 3) * MIB;
+    fake_address(8196 * MIB);
+    assert(aclrtMallocAlign32(&middle, size, 2) == 207001 && !middle);
+    assert(fake_releases() == 1);
+    fake_address(8193 * MIB);
+    assert(aclrtMallocAlign32(&middle, size, 2) == 0 && middle);
+    assert(aclrtFree(other) == 0);
+    assert(aclrtFree(first) == 0);
+    if (last) assert(aclrtFree(last) == 0);
+    expect_free(3964);
+    assert(aclrtFree(middle) == 0);
+    expect_free(3968);
+}
+
 static void test_acl_delegation(int (*allocate)(void **, size_t, int), int (*release)(void *)) {
     void *ptr = NULL;
     fake_fail_alloc(456);
@@ -325,6 +370,10 @@ int main(int argc, char **argv) {
             test_acl_pages();
         } else if (!strcmp(allocations, "shared-pages")) {
             test_shared_pages();
+        } else if (!strcmp(allocations, "shared-delegation")) {
+            test_shared_delegation();
+        } else if (!strcmp(allocations, "shared-span") || !strcmp(allocations, "shared-gap")) {
+            test_shared_span(!strcmp(allocations, "shared-gap"));
         } else if (!strcmp(allocations, "no-padding")) {
             void *ptr = NULL;
             fake_page_size(2 * MIB);

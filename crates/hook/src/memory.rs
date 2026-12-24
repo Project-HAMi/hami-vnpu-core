@@ -10,16 +10,21 @@ use limiter::worker::{AclCharge, AllocationKind, SchedulerClient};
 
 const MAX_NATIVE_DEPTH: usize = 32;
 
-pub(crate) struct AclAllocator<'a> {
+#[derive(Clone, Copy)]
+pub(crate) struct AclAllocator {
     pub free: fn(*mut c_void) -> i32,
-    pub charge: &'a dyn Fn(u64, u64) -> AclCharge,
+    pub charge: fn(u64, u64, bool) -> AclCharge,
+    pub padded: bool,
 }
 
 /// One same-card runtime allocation may use the enclosing ACL reservation.
 #[derive(Clone, Copy)]
 struct AclReservation {
     client: &'static SchedulerClient,
-    size: u64,
+    requested: u64,
+    reserved: u64,
+    /// A partially covered delegate must settle its charge even if ACL fails or returns a different pointer.
+    partial_allocator: Option<AclAllocator>,
 }
 
 #[derive(Clone, Copy)]
@@ -132,7 +137,7 @@ pub(crate) fn allocate_virtual(
 pub(crate) fn allocate_acl(
     output: *mut *mut c_void,
     size: usize,
-    allocator: AclAllocator<'_>,
+    allocator: AclAllocator,
     native: impl FnOnce() -> u64,
 ) -> i32 {
     allocate(
@@ -199,7 +204,7 @@ fn allocate(
     size: u64,
     kind: AllocationKind,
     legacy_malloc: bool,
-    acl: Option<AclAllocator<'_>>,
+    acl: Option<AclAllocator>,
     get_client: impl FnOnce() -> &'static SchedulerClient,
     native: impl FnOnce() -> u64,
 ) -> u64 {
@@ -218,21 +223,33 @@ fn allocate(
     if !client.is_hbm_limited() {
         return invoke(output, native);
     }
-    let borrowed = kind == AllocationKind::Virtual
-        && current
-            .acl_reservation
-            .is_some_and(|r| std::ptr::eq(r.client, client) && r.size == size);
-    let reserved = if borrowed || client.check_memory_quota(size) == RT_ERROR_NONE {
+    let borrowed = current.acl_reservation.filter(|r| {
+        kind == AllocationKind::Virtual && std::ptr::eq(r.client, client) && r.requested == size
+    });
+    let reserved = if let Some(r) = borrowed {
+        r.reserved
+    } else if client.check_memory_quota(size) == RT_ERROR_NONE {
         size
-    } else if acl.is_some() && client.can_share_hbm_mapping(size) {
-        0
     } else {
-        return RT_ERROR_MEMORY_ALLOCATION;
+        let Some(bytes) = acl.and_then(|_| client.reserve_shared_hbm(size)) else {
+            return RT_ERROR_MEMORY_ALLOCATION;
+        };
+        bytes
     };
-    let reservation = (acl.is_some() && reserved != 0).then_some(AclReservation { client, size });
-    let (result, transferred) = invoke_reserved(current, output, reservation, borrowed, native);
+    let partial = reserved < size;
+    let reservation = acl.map(|allocator| AclReservation {
+        client,
+        requested: size,
+        reserved,
+        partial_allocator: partial.then_some(allocator),
+    });
+    let (result, transferred) =
+        invoke_reserved(current, output, reservation, borrowed.is_some(), native);
     if result != RT_ERROR_NONE {
-        if borrowed || transferred {
+        if partial && transferred && result == RT_ERROR_MEMORY_ALLOCATION {
+            unsafe { std::ptr::write_unaligned(output as *mut u64, 0) };
+        }
+        if borrowed.is_some() || transferred {
             return result;
         }
         client.post_alloc_hbm_kind(0, reserved, result, kind);
@@ -249,9 +266,11 @@ fn allocate(
             booked = 0;
         }
         client.post_alloc_hbm_kind(pointer, booked, result, kind);
+    } else if partial {
+        return result;
     }
-    if let Some(acl) = acl {
-        let charge = (acl.charge)(pointer, size);
+    if let Some(acl) = acl.or(borrowed.and_then(|r| r.partial_allocator)) {
+        let charge = (acl.charge)(pointer, size, acl.padded);
         if matches!(charge, AclCharge::Bytes(n) if n == booked)
             || client.adjust_acl_hbm(pointer, charge)
         {

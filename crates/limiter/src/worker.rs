@@ -282,6 +282,14 @@ struct DeviceMappings {
 }
 
 impl DeviceMappings {
+    /// Only the two ends of a contiguous allocation can share mappings with live chunks.
+    fn reusable_bytes(&self) -> u64 {
+        let capacity = self.refs.len() as u64 * DEVICE_MAP_SIZE;
+        capacity
+            .saturating_sub(self.live_bytes)
+            .min(2 * (DEVICE_MAP_SIZE - 4096))
+    }
+
     fn pages(ptr: u64, size: u64) -> std::ops::RangeInclusive<u64> {
         ptr / DEVICE_MAP_SIZE..=(ptr + (size - 1)) / DEVICE_MAP_SIZE
     }
@@ -1559,14 +1567,16 @@ impl SchedulerClient {
         RT_ERROR_NONE
     }
 
-    /// A small ACL allocation can fit an existing mapping even when no new page fits.
-    pub fn can_share_hbm_mapping(&self, size: u64) -> bool {
-        if size >= DEVICE_MAP_SIZE {
-            return false;
+    /// Reserve the minimum new mappings after a full ACL reservation failed.
+    pub fn reserve_shared_hbm(&self, size: u64) -> Option<u64> {
+        let reusable = self.inner.device_mappings.lock().unwrap().reusable_bytes();
+        let needed = size
+            .saturating_sub(reusable)
+            .checked_next_multiple_of(DEVICE_MAP_SIZE)?;
+        if needed == 0 {
+            return Some(0);
         }
-        let mappings = self.inner.device_mappings.lock().unwrap();
-        let capacity = mappings.refs.len() as u64 * DEVICE_MAP_SIZE;
-        capacity.saturating_sub(mappings.live_bytes) >= size
+        (needed < size && self.check_memory_quota(needed) == RT_ERROR_NONE).then_some(needed)
     }
 
     /// Only the caller owns this virtual address until the ACL allocation returns.
