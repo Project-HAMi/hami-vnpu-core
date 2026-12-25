@@ -21,21 +21,99 @@ pub struct GlobalManagerSlot {
     pub avg_kernel_time: AtomicU64,
     pub last_heartbeat: AtomicU64, // CLOCK_MONOTONIC microseconds
     pub is_active: AtomicU32,
+    // Former padding identifies a dynamic lease without matching a legacy slot on reuse.
+    pub dynamic_generation: AtomicU32,
     pub compute_limit: AtomicU64,
+}
+
+impl GlobalManagerSlot {
+    pub(crate) fn is_dynamic(&self) -> bool {
+        let generation = self.dynamic_generation.load(Ordering::Relaxed);
+        generation != 0 && generation == self.generation.load(Ordering::Relaxed)
+    }
+
+    pub(crate) fn within_recovery_window(&self, now: u64) -> bool {
+        heartbeat_is_fresh(
+            now,
+            self.last_heartbeat.load(Ordering::Acquire),
+            crate::config::CALIBRATION_RECOVERY_US,
+        )
+    }
 }
 
 #[repr(C)]
 pub struct GlobalRegistry {
     pub lock_owner: AtomicU32,
+    // Two former padding words flag outstanding calls and unconfirmed Dynamic retirements.
+    pending_low: AtomicU32,
     pub lock_timestamp: AtomicU64,
 
     pub queue_head: AtomicU32,
     pub queue_tail: AtomicU32,
+    // Each former queue entry holds the generation of an unfinished early handoff.
     pub queue: [AtomicU32; MAX_MANAGERS],
 
     pub slots: [GlobalManagerSlot; MAX_MANAGERS],
 
     pub signal_counter: AtomicU32,
+    pending_high: AtomicU32,
+}
+
+impl GlobalRegistry {
+    /// Registration, batch close and retirement publish under the registry lock.
+    pub(crate) fn set_pending_launches(&self, index: usize, pending: bool) {
+        let word = if index < 32 {
+            &self.pending_low
+        } else {
+            &self.pending_high
+        };
+        let bit = 1 << (index % 32);
+        if pending {
+            word.fetch_or(bit, Ordering::Relaxed);
+        } else {
+            word.fetch_and(!bit, Ordering::Relaxed);
+        }
+    }
+
+    /// A lost Dynamic manager cannot confirm that its surviving workers have drained.
+    pub(crate) fn retire_manager(&self, index: usize) {
+        let slot = &self.slots[index];
+        if slot.is_dynamic() {
+            self.set_pending_launches(index, true);
+        }
+        slot.is_active.store(0, Ordering::Release);
+        self.queue[index].store(0, Ordering::Relaxed);
+    }
+
+    fn pending_mask(&self) -> u64 {
+        u64::from(self.pending_low.load(Ordering::Relaxed))
+            | (u64::from(self.pending_high.load(Ordering::Relaxed)) << 32)
+    }
+
+    /// Preserve an evicted group's marker until takeover or the end of its election window.
+    pub(crate) fn recovering(&self, index: usize, now: u64) -> bool {
+        let slot = &self.slots[index];
+        self.pending_mask() & (1 << index) != 0
+            && slot.is_dynamic()
+            && slot.within_recovery_window(now)
+    }
+
+    pub(crate) fn has_pending_launches(&self) -> bool {
+        let mut mask = self.pending_mask();
+        while mask != 0 {
+            let idx = mask.trailing_zeros() as usize;
+            let slot = &self.slots[idx];
+            if slot.is_dynamic()
+                && (slot.is_active.load(Ordering::Acquire) == 1
+                    || slot.within_recovery_window(monotonic_time_us()))
+            {
+                return true;
+            }
+            self.set_pending_launches(idx, false);
+            mask &= mask - 1;
+        }
+        false
+    }
 }
 
 // =========================================================================================
@@ -191,6 +269,8 @@ pub struct ProcessSlot {
     pub pid: ProcessOwner, // container PID and lifetime; zero = free
     pub hbm_used: [AtomicU64; NPU_DEVICE_MAX], // per-device HBM bytes
     pub is_active: AtomicU32, // 1 = registered
+    // Former tail padding counts Dynamic submissions across contexts and batches.
+    pub pending_launches: AtomicU32,
 }
 
 // The device-plugin monitor reads ProcessSlot by hardcoded byte offsets; lock the layout
@@ -200,6 +280,7 @@ const _: () = {
     assert!(std::mem::offset_of!(ProcessSlot, pid) == 0);
     assert!(std::mem::offset_of!(ProcessSlot, hbm_used) == 8);
     assert!(std::mem::offset_of!(ProcessSlot, is_active) == 72);
+    assert!(std::mem::offset_of!(ProcessSlot, pending_launches) == 76);
 };
 
 #[repr(C)]
@@ -245,9 +326,21 @@ pub struct LocalContainerShmem {
     pub admitted_tokens: [AtomicU64; MAX_WORKERS],
 }
 
+impl LocalContainerShmem {
+    pub(crate) fn has_pending_launches(&self) -> bool {
+        self.procs
+            .iter()
+            .any(|slot| slot.pending_launches.load(Ordering::Acquire) != 0)
+    }
+}
+
 const _: () = {
+    assert!(MAX_MANAGERS == 64);
     assert!(std::mem::size_of::<GlobalManagerSlot>() == 40);
     assert!(std::mem::size_of::<GlobalRegistry>() == 2848);
+    assert!(std::mem::offset_of!(GlobalRegistry, lock_timestamp) == 8);
+    assert!(std::mem::offset_of!(GlobalRegistry, queue) == 24);
+    assert!(std::mem::offset_of!(GlobalRegistry, signal_counter) == 2840);
     assert!(std::mem::size_of::<LocalContainerShmem>() == 6768);
     assert!(std::mem::size_of::<NormalTokens>() == 8);
     assert!(std::mem::offset_of!(LocalContainerShmem, policy_id) == 28);

@@ -78,6 +78,7 @@ fn retire_slot(slot: &shmem::ProcessSlot, previous: u64, cleaner: u64) -> bool {
     for used in &slot.hbm_used {
         used.store(0, Ordering::SeqCst);
     }
+    slot.pending_launches.store(0, Ordering::Release);
     slot.is_active.store(0, Ordering::Release);
     slot.pid.publish(0);
     true
@@ -207,9 +208,28 @@ enum LaunchOutcome {
 pub struct LaunchTicket {
     submission: Option<(Arc<ContextTiming>, Arc<AtomicU64>)>,
     dispatch: Option<(BatchId, Option<usize>)>,
+    pending: Option<(&'static shmem::ProcessSlot, u32)>,
 }
 
 impl LaunchTicket {
+    fn track(
+        mut self,
+        timing: &Arc<ContextTiming>,
+        lock: &InnerLock,
+        identity: StreamIdentity,
+        dispatch: Option<(BatchId, Option<usize>)>,
+    ) -> Self {
+        if dispatch.is_some() {
+            lock.admitted_tokens.fetch_add(1, Ordering::Relaxed);
+            lock.in_flight.fetch_add(1, Ordering::Relaxed);
+        }
+        let outstanding = lock.outstanding_by_stream[&identity].clone();
+        outstanding.fetch_add(1, Ordering::Relaxed);
+        self.submission = Some((timing.clone(), outstanding));
+        self.dispatch = dispatch;
+        self
+    }
+
     pub fn complete(mut self, success: bool) {
         self.finish(if success {
             LaunchOutcome::Submitted
@@ -224,6 +244,13 @@ impl LaunchTicket {
     }
 
     fn finish(&mut self, outcome: LaunchOutcome) {
+        if let Some((slot, pid)) = self.pending.take() {
+            if pid != std::process::id() {
+                self.submission = None;
+                return;
+            }
+            slot.pending_launches.fetch_sub(1, Ordering::Release);
+        }
         let Some((timing, outstanding)) = self.submission.take() else {
             return;
         };
@@ -925,6 +952,7 @@ impl SchedulerClient {
                 for used in &slot.hbm_used {
                     used.store(0, Ordering::SeqCst);
                 }
+                slot.pending_launches.store(0, Ordering::Relaxed);
                 slot.is_active.store(1, Ordering::Release);
                 slot.pid.publish(owner);
                 publish_usage(shmem);
@@ -937,21 +965,31 @@ impl SchedulerClient {
 
 // Limit computing power
 impl SchedulerClient {
+    /// Publish before the token CAS so closing a grant observes even a paused admission.
     #[inline]
-    fn try_consume_one_token(&self, batch: u64) -> bool {
+    fn try_consume_one_token(&self, batch: u64) -> Option<LaunchTicket> {
         let remaining = &self.inner.shmem.tokens_remaining;
         let snapshot = remaining.snapshot();
         let current_batch = || {
             self.inner.shmem.state.load(Ordering::Acquire) == STATE_RUNNING
                 && self.inner.shmem.batch_id.load(Ordering::Acquire) == batch
         };
-        // A state change after a successful reservation may conservatively
-        // retire that old ticket. Never refund into a potentially newer batch.
-        current_batch()
+        if snapshot & shmem::NormalTokens::MAX_TOKENS == 0
+            || !current_batch()
+            || !self.admission_manager_is_live()
+        {
+            return None;
+        }
+        let mut ticket = LaunchTicket::default();
+        if self.inner.sched_policy == SchedPolicy::Dynamic {
+            let slot = &self.inner.shmem.procs[self.inner.my_proc_idx];
+            slot.pending_launches.fetch_add(1, Ordering::Relaxed);
+            ticket.pending = Some((slot, self.inner.owner_pid));
+        }
+        (remaining.try_acquire(snapshot, batch)
             && self.admission_manager_is_live()
-            && remaining.try_acquire(snapshot, batch)
-            && self.admission_manager_is_live()
-            && current_batch()
+            && current_batch())
+        .then_some(ticket)
     }
 
     #[cfg(test)]
@@ -981,14 +1019,9 @@ impl SchedulerClient {
             && lock.batch_active
             && lock.current_batch_id == batch.number
             && lock.generation == batch.generation
-            && self.try_consume_one_token(batch.number)
+            && let Some(ticket) = self.try_consume_one_token(batch.number)
         {
-            return Some(Self::launch_ticket(
-                timing,
-                &lock,
-                user_stream,
-                Some((batch, Some(stream))),
-            ));
+            return Some(ticket.track(timing, &lock, user_stream, Some((batch, Some(stream)))));
         }
         None
     }
@@ -997,24 +1030,6 @@ impl SchedulerClient {
         BatchId {
             generation: self.inner.shmem.manager_generation.load(Ordering::Acquire),
             number: self.inner.shmem.batch_id.load(Ordering::Acquire),
-        }
-    }
-
-    fn launch_ticket(
-        timing: &Arc<ContextTiming>,
-        lock: &InnerLock,
-        identity: StreamIdentity,
-        dispatch: Option<(BatchId, Option<usize>)>,
-    ) -> LaunchTicket {
-        if dispatch.is_some() {
-            lock.admitted_tokens.fetch_add(1, Ordering::Relaxed);
-            lock.in_flight.fetch_add(1, Ordering::Relaxed);
-        }
-        let outstanding = lock.outstanding_by_stream[&identity].clone();
-        outstanding.fetch_add(1, Ordering::Relaxed);
-        LaunchTicket {
-            submission: Some((timing.clone(), outstanding)),
-            dispatch,
         }
     }
 
@@ -1126,7 +1141,13 @@ impl SchedulerClient {
             let batch = self.batch_id();
 
             match state {
-                STATE_RUNNING if self.try_consume_one_token(batch.number) => {
+                STATE_RUNNING => {
+                    let Some(ticket) = self.try_consume_one_token(batch.number) else {
+                        drop(updates);
+                        drop(lock);
+                        wait(STATE_RUNNING, ACTIVE_PHASE_POLL_US);
+                        continue;
+                    };
                     drop(updates);
                     if !lock.batch_active
                         || lock.current_batch_id != batch.number
@@ -1147,17 +1168,7 @@ impl SchedulerClient {
                         });
                     }
                     lock.outstanding_by_stream.entry(user_stream).or_default();
-                    return Some(Self::launch_ticket(
-                        &timing,
-                        &lock,
-                        user_stream,
-                        Some((batch, stream)),
-                    ));
-                }
-                STATE_RUNNING => {
-                    drop(updates);
-                    drop(lock);
-                    wait(STATE_RUNNING, ACTIVE_PHASE_POLL_US);
+                    return Some(ticket.track(&timing, &lock, user_stream, Some((batch, stream))));
                 }
                 STATE_MEASURING => {
                     drop(updates);
@@ -1172,7 +1183,12 @@ impl SchedulerClient {
                         >= shared.overdraft_timeout_us.load(Ordering::Relaxed) as u128;
                     if limit > 0 && self.try_idle_overdraft(timed_out) {
                         lock.outstanding_by_stream.entry(user_stream).or_default();
-                        return Some(Self::launch_ticket(&timing, &lock, user_stream, None));
+                        return Some(LaunchTicket::default().track(
+                            &timing,
+                            &lock,
+                            user_stream,
+                            None,
+                        ));
                     }
                     drop(updates);
                     drop(lock);
@@ -1932,6 +1948,7 @@ mod tests {
         dead_slot.pid.store(4242, Ordering::Release);
         dead_slot.hbm_used[0].store(4, Ordering::Release);
         dead_slot.hbm_used[1].store(2, Ordering::Release);
+        dead_slot.pending_launches.store(1, Ordering::Release);
         dead_slot.is_active.store(1, Ordering::Release);
         shmem.memory_used.store(12, Ordering::Release);
 
@@ -1960,6 +1977,7 @@ mod tests {
         assert_eq!(dead_slot.pid.load(Ordering::Acquire), 0);
         assert_eq!(dead_slot.hbm_used[0].load(Ordering::Acquire), 0);
         assert_eq!(dead_slot.hbm_used[1].load(Ordering::Acquire), 0);
+        assert_eq!(dead_slot.pending_launches.load(Ordering::Acquire), 0);
         assert_eq!(dead_slot.is_active.load(Ordering::Acquire), 0);
     }
     /// Dropping one independently constructed client must retain its sibling's quota.

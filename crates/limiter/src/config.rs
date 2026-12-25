@@ -20,6 +20,10 @@ pub const DEFAULT_COMPUTE_LIMIT: u32 = 1;
 pub const DEFAULT_MEMORY_LIMIT_MB: u64 = 0;
 pub const DEFAULT_SCHED_POLICY: SchedPolicy = SchedPolicy::Spatial;
 pub(crate) const MANAGER_HEARTBEAT_TIMEOUT_US: u64 = 3_000_000;
+pub(crate) const MANAGER_POLL_MS: u64 = 500;
+/// Cover the election delay and one supervisor poll after the last heartbeat.
+pub(crate) const CALIBRATION_RECOVERY_US: u64 =
+    MANAGER_HEARTBEAT_TIMEOUT_US + MANAGER_POLL_MS * 1000;
 
 #[derive(Debug, Clone, Copy)]
 pub struct OverdraftConfig {

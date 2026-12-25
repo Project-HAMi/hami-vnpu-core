@@ -30,7 +30,7 @@ fn benchmark_same_stream_admission() {
     let direct = client(iterations, true);
     let start = Instant::now();
     for _ in 0..iterations {
-        assert!(direct.try_consume_one_token(42));
+        assert!(direct.try_consume_one_token(42).is_some());
     }
     println!("ticket_debit_ns_per_op={:.2}", start.elapsed().as_nanos() as f64 / iterations as f64);
 }
@@ -60,6 +60,29 @@ fn benchmark_same_stream_contended() {
     assert_eq!(remaining(&c), 0);
     println!("threads={THREADS} iterations={count} elapsed_ns={} ns_per_admission={:.2}",
              elapsed.as_nanos(), elapsed.as_nanos() as f64 / count as f64);
+}
+
+#[test]
+fn pending_launches_survive_rollover_and_retire_once_on_every_outcome() {
+    let c = client(4, true);
+    let pending = &c.inner.shmem.procs[0].pending_launches;
+    let success = c.wait_for_token(6);
+    let failure = c.wait_for_token(7);
+    let canceled = c.wait_for_sync_token(None).unwrap();
+    let abandoned = c.wait_for_token(6);
+    assert_eq!(pending.load(Ordering::Acquire), 4);
+    canceled.cancel();
+    assert_eq!(pending.load(Ordering::Acquire), 3);
+    start_batch(&c, 43, 2);
+    let current = c.wait_for_token(6);
+    assert_eq!(pending.load(Ordering::Acquire), 4);
+    failure.complete(false);
+    drop(abandoned);
+    success.complete(true);
+    assert_eq!(pending.load(Ordering::Acquire), 1);
+    c.retire_context(DEFAULT_CONTEXT);
+    current.complete(true);
+    assert_eq!(pending.load(Ordering::Acquire), 0);
 }
 
 #[test]
@@ -252,6 +275,8 @@ fn admission_across_equal_balance_rollover(active: bool, after_cas: bool) {
     let (rx, thread) = waiting_thread(c.clone(), 6);
     let (reached, resume) = observed::BARRIERS.get().unwrap();
     reached.wait();
+    let pending = &c.inner.shmem.procs[0].pending_launches;
+    assert_eq!(pending.load(Ordering::Acquire), 1);
     // The manager can advance after its bounded report timeout, even while
     // this context's lock is held. Reproduce its shared-state publication.
     c.inner.shmem.tokens_remaining.close();
@@ -265,6 +290,7 @@ fn admission_across_equal_balance_rollover(active: bool, after_cas: bool) {
     resume.wait();
     rx.recv_timeout(Duration::from_secs(2)).unwrap();
     thread.join().unwrap();
+    assert_eq!(pending.load(Ordering::Acquire), 0);
     let context = timing(&c);
     let lock = context.lock.read().unwrap();
     assert_eq!(lock.current_batch_id, 43,
@@ -297,8 +323,8 @@ fn normal_token_first_ticket_round_change_after_cas_registers_new_batch() {
 #[test]
 fn take_one_sequential_zero_never_wraps() {
     let c=client(37,true);
-    for expected in (0..37).rev() { assert!(c.try_consume_one_token(42)); assert_eq!(expected,remaining(&c)); }
-    for _ in 0..100 { assert!(!c.try_consume_one_token(42)); assert_eq!(0,remaining(&c)); }
+    for expected in (0..37).rev() { assert!(c.try_consume_one_token(42).is_some()); assert_eq!(expected,remaining(&c)); }
+    for _ in 0..100 { assert!(c.try_consume_one_token(42).is_none()); assert_eq!(0,remaining(&c)); }
     assert_eq!(1,c.inner.shmem.active_workers.load(Ordering::Acquire));
     assert!(calls().is_empty());
 }
@@ -310,13 +336,13 @@ fn exactly_one_contender_can_consume_the_last_ticket() {
     let threads: Vec<_> = (0..32).map(|_| {
         let c = c.clone();
         let barrier = barrier.clone();
-        thread::spawn(move || { barrier.wait(); c.try_consume_one_token(42) })
+        thread::spawn(move || { barrier.wait(); c.try_consume_one_token(42).is_some() })
     }).collect();
     barrier.wait();
     let winners = threads.into_iter().filter_map(|t| t.join().unwrap().then_some(())).count();
     assert_eq!(winners, 1);
     assert_eq!(remaining(&c), 0);
-    assert!(!c.try_consume_one_token(42));
+    assert!(c.try_consume_one_token(42).is_none());
 }
 
 #[test]
@@ -329,7 +355,7 @@ fn concurrent_take_one_conserves_budget_and_never_exposes_wrapped_balance() {
     })};
     let threads:Vec<_>=(0..16).map(|_| {let c=c.clone();let n=successes.clone();let b=barrier.clone();
         thread::spawn(move || { b.wait(); loop {
-            if c.try_consume_one_token(42) {n.fetch_add(1,Ordering::Relaxed);}
+            if c.try_consume_one_token(42).is_some() {n.fetch_add(1,Ordering::Relaxed);}
             else if remaining(&c)==0 {break;} // A CAS collision alone is not exhaustion.
         } }) }).collect();
     barrier.wait();for h in threads {h.join().unwrap();}
@@ -802,6 +828,31 @@ fn event_query_error_keeps_the_batch_unreported() {
 }
 
 #[test]
+fn partial_dynamic_batch_retires_its_start_without_recording_a_tail() {
+    let c = client(2, false);
+    submit(&c, 6);
+    crate::externed_api::hold_stream(6);
+    clear_calls();
+    let shared = c.inner.shmem;
+    assert_eq!(shared.tokens_remaining.close(), 1);
+    shared.state.store(STATE_IDLE, Ordering::Release);
+    futex::wake_all(&shared.state);
+    wait_until(|| calls().iter().any(|call| matches!(call, Call::Query(11))));
+    assert!(!calls().iter().any(|call| matches!(call, Call::Record(_, _))));
+    assert_eq!(shared.reported_count.load(Ordering::Acquire), 0);
+    crate::externed_api::complete_stream(6);
+    let context = timing(&c);
+    wait_until(|| matches!(context.lock.read().unwrap().measurement, Measurement::Available));
+    start_batch(&c, 43, 1);
+    submit(&c, 6);
+    close_batch(&c);
+    wait_until(|| shared.reported_count.load(Ordering::Acquire) == 1);
+    assert_eq!(shared.reports[0].batch_id.load(Ordering::Acquire), 43);
+    assert_eq!(shared.reports[0].duration_us.load(Ordering::Acquire), 2500);
+    assert_no_device_wait();
+}
+
+#[test]
 fn missing_event_query_reserves_events_until_completion_can_be_known() {
     let c = client(1, false);
     submit(&c, 6);
@@ -1127,6 +1178,32 @@ fn stale_free_slot_observation_cannot_erase_a_preserved_report() {
 }
 
 #[test]
+fn fork_child_cannot_retire_a_parent_launch() {
+    let mut c = client(1, true);
+    let path = std::env::temp_dir().join(format!("vnpu-fork-launch-{}", std::process::id()));
+    let shared = shmem::setup::open_or_create_local(path.to_str().unwrap()).unwrap();
+    std::fs::remove_file(path).unwrap();
+    Arc::get_mut(&mut c.inner).unwrap().shmem = shared;
+    shared.initialized.store(1, Ordering::Release);
+    shared.manager_generation.store(1, Ordering::Release);
+    shared.manager_heartbeat.store(monotonic_time_us(), Ordering::Release);
+    start_batch(&c, 42, 1);
+    let ticket = c.wait_for_token(6);
+    let child = unsafe { libc::fork() };
+    assert!(child >= 0);
+    if child == 0 {
+        ticket.complete(true);
+        unsafe { libc::_exit(0) }
+    }
+    let mut status = 0;
+    assert_eq!(unsafe { libc::waitpid(child, &mut status, 0) }, child);
+    assert_eq!(status, 0);
+    assert_eq!(shared.procs[0].pending_launches.load(Ordering::Acquire), 1);
+    ticket.complete(true);
+    assert!(!shared.has_pending_launches());
+}
+
+#[test]
 fn fork_return_cannot_refund_the_parents_shared_ledger() {
     let mut client = client(0, false);
     let path = std::env::temp_dir().join(format!("vnpu-fork-completion-{}", std::process::id()));
@@ -1177,7 +1254,7 @@ fn stale_manager_cannot_authorize_normal_or_overdraft_launches() {
     let c = client(3, true);
     let shared = c.inner.shmem;
     shared.manager_heartbeat.store(0, Ordering::Release);
-    assert!(!c.try_consume_one_token(42));
+    assert!(c.try_consume_one_token(42).is_none());
     assert_eq!(remaining(&c), 3, "an already expired lease must not spend a ticket");
     shared.state.store(STATE_IDLE, Ordering::Release);
     shared.overdraft_limit.store(10, Ordering::Release);
