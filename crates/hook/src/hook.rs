@@ -178,14 +178,14 @@ pub unsafe extern "C" fn rtsStreamEndTaskUpdate(stream: *mut c_void) -> i32 {
 
 #[unsafe(no_mangle)]
 pub extern "C" fn rtMalloc(devPtr: u64, size: u64, t: u32, moduleId: u16) -> u64 {
-    crate::memory::allocate_virtual(devPtr, size, true, || {
+    crate::memory::allocate_virtual(devPtr, size, true, rtFree, || {
         passthrough!("rtMalloc", (u64, u64, u32, u16), devPtr, size, t, moduleId)
     })
 }
 
 #[unsafe(no_mangle)]
 pub extern "C" fn rtMallocCached(devPtr: u64, size: u64, t: u32, moduleId: u16) -> u64 {
-    crate::memory::allocate_virtual(devPtr, size, false, || {
+    crate::memory::allocate_virtual(devPtr, size, false, rtFree, || {
         passthrough!(
             "rtMallocCached",
             (u64, u64, u32, u16),
@@ -197,12 +197,25 @@ pub extern "C" fn rtMallocCached(devPtr: u64, size: u64, t: u32, moduleId: u16) 
     })
 }
 
-// CANN 8.5.2's rtsMalloc tail-calls this five-argument runtime entry point.
-// Preserve both 32-bit arguments and the configuration pointer unchanged; this
-// policy/configuration ABI differs from rtMalloc's type flags/module ID.
+/// Newer runtimes can service rtsMalloc without calling the rtMemAlloc export.
+#[unsafe(no_mangle)]
+pub extern "C" fn rtsMalloc(devPtr: u64, size: u64, policy: u32, flags: u32, cfg: u64) -> u64 {
+    crate::memory::allocate_virtual(devPtr, size, false, rtsFree, || {
+        passthrough!(
+            "rtsMalloc",
+            (u64, u64, u32, u32, u64),
+            devPtr,
+            size,
+            policy,
+            flags,
+            cfg
+        )
+    })
+}
+
 #[unsafe(no_mangle)]
 pub extern "C" fn rtMemAlloc(devPtr: u64, size: u64, policy: u32, flags: u32, cfg: u64) -> u64 {
-    crate::memory::allocate_virtual(devPtr, size, false, || {
+    crate::memory::allocate_virtual(devPtr, size, false, rtFree, || {
         passthrough!(
             "rtMemAlloc",
             (u64, u64, u32, u32, u64),
@@ -241,7 +254,7 @@ pub extern "C" fn rtMallocPhysical(handle: u64, size: u64, prop: u64, flags: u64
     else {
         return native();
     };
-    crate::memory::allocate_on_device(handle, size, device, AllocationKind::Physical, true, native)
+    crate::memory::allocate_physical(handle, size, device, true, native)
 }
 
 // CANN's runtime ABI takes the mapped VA first, then the output handle.
@@ -256,6 +269,13 @@ pub extern "C" fn rtMemRetainAllocationHandle(virPtr: u64, handle: u64) -> u64 {
 pub extern "C" fn rtFreePhysical(handle: u64) -> u64 {
     crate::memory::free_with_accounting(handle, AllocationKind::Physical, || {
         passthrough!("rtFreePhysical", (u64), handle)
+    })
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn rtFreeWithDevSync(ptr: u64) -> u64 {
+    crate::memory::free_with_accounting(ptr, AllocationKind::Virtual, || {
+        passthrough!("rtFreeWithDevSync", (u64), ptr)
     })
 }
 

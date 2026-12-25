@@ -19,8 +19,9 @@ import sys
 RUNTIME_HOOKS = {
     "rtAicpuKernelLaunchExWithArgs", "rtAicpuKernelLaunchWithFlag",
     "rtKernelLaunchWithFlagV2", "rtKernelLaunchWithHandleV2", "rtModelExecute",
-    "rtMalloc", "rtMallocCached", "rtMemAlloc", "rtMallocPhysical",
-    "rtFreePhysical", "rtsMemMallocPhysical", "rtFree", "rtsFree", "rtMemGetInfoEx",
+    "rtMalloc", "rtMallocCached", "rtMemAlloc", "rtsMalloc", "rtMallocPhysical",
+    "rtFreePhysical", "rtsMemMallocPhysical", "rtsMemFreePhysical",
+    "rtFree", "rtsFree", "rtFreeWithDevSync", "rtMemGetInfoEx",
     "rtDvppMalloc", "rtDvppMallocWithFlag", "rtDvppFree", "rtMemRetainAllocationHandle",
     "rtSetDevice", "rtCtxSetCurrent", "rtStreamCreate", "rtStreamCreateWithFlags",
     "rtStreamCreateWithConfig", "rtStreamDestroy", "rtStreamDestroyForce",

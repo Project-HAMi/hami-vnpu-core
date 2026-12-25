@@ -42,11 +42,11 @@ LD_PRELOAD=/opt/hami/libvnpu.so python3 your_model.py
 
 HBM 准入包含未完成的分配预留，分配失败时退回预留。切卡后释放已拦截的分配，仍扣减原属卡的用量。ACL 与 runtime 之间的同一笔分配只计一次，配置原样交给 CANN 校验。
 
-ACL 虚拟显存分配按芯片和接口要求加入填充，再按 `aclrtPointerGetAttributes` 返回的设备页大小向上取整。查不到页大小时按申请量记账。对于 4 KiB 设备页，同一进程在同一卡上共用的 [2 MiB 驱动映射](https://gitcode.com/cann/driver/blob/e0bb8840578352e51b89630ad0f417c74670bc1e/src/ascend_hal/svm/v2/devmm/devmm_virt_com_heap.h#L21) 只计一次，最后一块释放后退账。库在分配后复查配额，超额时释放本次分配并返回 `207001`。检查前驱动用量可能短暂超出配额。
+ACL 虚拟显存分配按芯片和接口要求加入填充，再按 `aclrtPointerGetAttributes` 返回的设备页大小向上取整。直接调用 `rtMalloc`、`rtMallocCached`、`rtMemAlloc` 和 `rtsMalloc` 时，按 `rtPointerGetAttributes` 返回的设备页大小向上取整，不额外添加 ACL 填充。查不到属性时按申请量记账。对于 4 KiB 设备页，同一进程在同一卡上共用的 [2 MiB 驱动映射](https://gitcode.com/cann/driver/blob/e0bb8840578352e51b89630ad0f417c74670bc1e/src/ascend_hal/svm/v2/devmm/devmm_virt_com_heap.h#L21) 只计一次，最后一块释放后退账。库在分配后复查配额，超额时释放本次分配并返回 `207001`。检查前驱动用量可能短暂超出配额。
 
-记账对象是当前容器本地记账组创建的分配。导出、导入或映射已有分配不会新增费用；从容器外导入的显存不计费。通过 `rtFree`、`rtsFree` 或 `rtFreePhysical` 成功释放时，按原分配记录退账。释放失败保留费用；并发释放期间地址被复用，也不会删除新分配的记录。
+记账对象是当前容器本地记账组创建的分配。导出、导入或映射已有分配不会新增费用；从容器外导入的显存不计费。通过 `rtFree`、`rtsFree`、`rtFreeWithDevSync`、`rtFreePhysical` 或 `rtsMemFreePhysical` 成功释放时，按原分配记录退账。释放失败保留费用；并发释放期间地址被复用，也不会删除新分配的记录。
 
-DVPP 分配通过 `rtMemAlloc`、`rtDvppMalloc` 和 `rtDvppMallocWithFlag` 拦截。物理分配通过 `rtMallocPhysical` 或 `rtsMemMallocPhysical` 拦截；显式指定目标卡时，记到该卡。对已跟踪的物理句柄执行 retain，只增加引用数，不重复计费。最后一个引用成功释放，且在途生命周期操作完成后，才退回原费用。Managed/UVM 和驱动共享池/Buffer 记账不在本次支持范围内。
+通过 `rtMemAlloc`、`rtsMalloc`、`rtDvppMalloc` 和 `rtDvppMallocWithFlag` 分配的显存，若 runtime 将指针标为 DVPP，则按每次 runtime 申请量向上取整到 4 KiB。驱动可能为内存池额外预留显存。物理分配通过 `rtMallocPhysical` 或 `rtsMemMallocPhysical` 拦截；显式指定目标卡时，记到该卡。对已跟踪的物理句柄执行 retain，只增加引用数，不重复计费。最后一个引用成功释放，且在途生命周期操作完成后，才退回原费用。Managed/UVM 和驱动共享池/Buffer 记账不在本次支持范围内。
 
 每卡域的 DCMI 快照仅用于诊断，不覆盖这份记账。限额覆盖被拦截的分配，并非驱动归属到进程的全部物理 HBM。Runtime/Context 开销及绕过 Hook 的分配路径可能使驱动用量更高。每张卡上的不同 Context 使用各自的计时 stream/event。每卡域有 32 个由 Context 共享的计时/报告槽位和 64 个进程记账槽位；空分 worker 不占计时槽位。刚销毁的 Context 已完成的报告可能保留到当前批次消费完毕。
 

@@ -2,6 +2,7 @@
 
 use std::cell::Cell;
 use std::ffi::c_void;
+use std::sync::atomic::AtomicPtr;
 
 use limiter::externed_api::{
     RT_ERROR_MEMORY_ALLOCATION, RT_ERROR_NONE, rtGetDevice, rtGetDevicePhyIdByIndex,
@@ -15,6 +16,59 @@ pub(crate) struct AclAllocator {
     pub free: fn(*mut c_void) -> i32,
     pub charge: fn(u64, u64, bool) -> AclCharge,
     pub padded: bool,
+}
+
+#[derive(Clone, Copy)]
+enum Allocator {
+    Acl(AclAllocator),
+    Runtime(extern "C" fn(u64) -> u64),
+    Physical,
+}
+
+pub(crate) fn device_charge(size: u64, page: u64) -> AclCharge {
+    let aligned = size.checked_next_multiple_of(page).unwrap_or(u64::MAX);
+    if page == 4096 {
+        AclCharge::DeviceChunks(aligned)
+    } else {
+        AclCharge::Bytes(aligned)
+    }
+}
+
+#[repr(C)]
+#[derive(Default)]
+struct RuntimeAttributes {
+    memory_type: u32,
+    location_type: u32,
+    device: u32,
+    page_size: u32,
+}
+
+/// DVPP suballocations use 4 KiB units even when the pool reports 2 MiB pages.
+fn runtime_charge(pointer: u64, size: u64) -> AclCharge {
+    type Query = unsafe extern "C" fn(*mut RuntimeAttributes, *const c_void) -> i32;
+    static QUERY: AtomicPtr<c_void> = AtomicPtr::new(std::ptr::null_mut());
+    const RT_MEMORY_TYPE_DEVICE: u32 = 2;
+    const RT_MEMORY_TYPE_DVPP: u32 = 4;
+    const RT_MEMORY_LOC_DEVICE: u32 = 1;
+    let Some(address) = limiter::dynamic::resolve_sdk_symbol(&QUERY, c"rtPointerGetAttributes")
+    else {
+        return AclCharge::Bytes(size);
+    };
+    let query: Query = unsafe { std::mem::transmute(address) };
+    let mut attrs = RuntimeAttributes::default();
+    let rc = unsafe { query(&mut attrs, pointer as *const c_void) };
+    if rc != 0 || attrs.location_type != RT_MEMORY_LOC_DEVICE {
+        return AclCharge::Bytes(size);
+    }
+    match attrs.memory_type {
+        RT_MEMORY_TYPE_DEVICE if attrs.page_size.is_power_of_two() => {
+            device_charge(size, u64::from(attrs.page_size))
+        }
+        RT_MEMORY_TYPE_DVPP => {
+            AclCharge::Bytes(size.checked_next_multiple_of(4096).unwrap_or(u64::MAX))
+        }
+        _ => AclCharge::Bytes(size),
+    }
 }
 
 /// One same-card runtime allocation may use the enclosing ACL reservation.
@@ -121,14 +175,14 @@ pub(crate) fn allocate_virtual(
     output: u64,
     size: u64,
     legacy_malloc: bool,
+    free: extern "C" fn(u64) -> u64,
     native: impl FnOnce() -> u64,
 ) -> u64 {
     allocate(
         output,
         size,
-        AllocationKind::Virtual,
+        Allocator::Runtime(free),
         legacy_malloc,
-        None,
         crate::npu_limiter,
         native,
     )
@@ -143,28 +197,25 @@ pub(crate) fn allocate_acl(
     allocate(
         output as u64,
         size as u64,
-        AllocationKind::Virtual,
+        Allocator::Acl(allocator),
         false,
-        Some(allocator),
         crate::npu_limiter,
         native,
     ) as i32
 }
 
-pub(crate) fn allocate_on_device(
+pub(crate) fn allocate_physical(
     output: u64,
     size: u64,
     device: i32,
-    kind: AllocationKind,
     legacy_malloc: bool,
     native: impl FnOnce() -> u64,
 ) -> u64 {
     allocate(
         output,
         size,
-        kind,
+        Allocator::Physical,
         legacy_malloc,
-        None,
         || crate::npu_limiter_for_device(device),
         native,
     )
@@ -202,9 +253,8 @@ fn invoke_reserved(
 fn allocate(
     output: u64,
     size: u64,
-    kind: AllocationKind,
+    allocator: Allocator,
     legacy_malloc: bool,
-    acl: Option<AclAllocator>,
     get_client: impl FnOnce() -> &'static SchedulerClient,
     native: impl FnOnce() -> u64,
 ) -> u64 {
@@ -223,6 +273,11 @@ fn allocate(
     if !client.is_hbm_limited() {
         return invoke(output, native);
     }
+    let (kind, acl) = match allocator {
+        Allocator::Acl(acl) => (AllocationKind::Virtual, Some(acl)),
+        Allocator::Runtime(_) => (AllocationKind::Virtual, None),
+        Allocator::Physical => (AllocationKind::Physical, None),
+    };
     let borrowed = current.acl_reservation.filter(|r| {
         kind == AllocationKind::Virtual && std::ptr::eq(r.client, client) && r.requested == size
     });
@@ -231,7 +286,10 @@ fn allocate(
     } else if client.check_memory_quota(size) == RT_ERROR_NONE {
         size
     } else {
-        let Some(bytes) = acl.and_then(|_| client.reserve_shared_hbm(size)) else {
+        if kind == AllocationKind::Physical {
+            return RT_ERROR_MEMORY_ALLOCATION;
+        }
+        let Some(bytes) = client.reserve_shared_hbm(size) else {
             return RT_ERROR_MEMORY_ALLOCATION;
         };
         bytes
@@ -269,21 +327,35 @@ fn allocate(
     } else if partial {
         return result;
     }
-    if let Some(acl) = acl.or(borrowed.and_then(|r| r.partial_allocator)) {
-        let charge = (acl.charge)(pointer, size, acl.padded);
-        if matches!(charge, AclCharge::Bytes(n) if n == booked)
-            || client.adjust_acl_hbm(pointer, charge)
-        {
-            return result;
-        }
-        let release = || (acl.free)(pointer as *mut c_void) as u64;
-        if free_with_accounting(pointer, kind, release) != RT_ERROR_NONE {
-            crate::spatial::fatal("cannot release over-quota ACL allocation");
-        }
-        unsafe { std::ptr::write_unaligned(output as *mut u64, 0) };
-        return RT_ERROR_MEMORY_ALLOCATION;
+    let allocator = match (allocator, borrowed) {
+        (Allocator::Runtime(_), Some(r)) => match r.partial_allocator {
+            Some(acl) => Allocator::Acl(acl),
+            None => return result,
+        },
+        _ => allocator,
+    };
+    let charge = match allocator {
+        Allocator::Acl(acl) => (acl.charge)(pointer, size, acl.padded),
+        Allocator::Runtime(_) => runtime_charge(pointer, size),
+        Allocator::Physical => return result,
+    };
+    if matches!(charge, AclCharge::Bytes(n) if n == booked)
+        || client.adjust_acl_hbm(pointer, charge)
+    {
+        return result;
     }
-    result
+    let rc = match allocator {
+        Allocator::Acl(acl) => {
+            free_with_accounting(pointer, kind, || (acl.free)(pointer as *mut c_void) as u64)
+        }
+        Allocator::Runtime(free) => free(pointer),
+        Allocator::Physical => unreachable!(),
+    };
+    if rc != RT_ERROR_NONE {
+        crate::spatial::fatal("cannot release over-quota allocation");
+    }
+    unsafe { std::ptr::write_unaligned(output as *mut u64, 0) };
+    RT_ERROR_MEMORY_ALLOCATION
 }
 
 #[repr(C)]

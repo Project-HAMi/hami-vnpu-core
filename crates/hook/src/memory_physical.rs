@@ -26,12 +26,16 @@ pub extern "C" fn rtsMemMallocPhysical(handle: u64, size: u64, policy: u32, cfg:
     let Some(target) = target else {
         return native();
     };
-    crate::memory::allocate_on_device(
-        handle,
-        size,
-        target,
-        AllocationKind::Physical,
-        false,
-        native,
-    )
+    crate::memory::allocate_physical(handle, size, target, false, native)
+}
+
+/// RTS receives the address of a handle and can clear it on success.
+#[unsafe(no_mangle)]
+pub extern "C" fn rtsMemFreePhysical(handle: u64) -> u64 {
+    let native = || passthrough!("rtsMemFreePhysical", (u64), handle);
+    if handle == 0 || !limiter::config::vnpu_configuration_requested() {
+        return native();
+    }
+    let value = unsafe { std::ptr::read_unaligned(handle as *const u64) };
+    crate::memory::free_with_accounting(value, AllocationKind::Physical, native)
 }
