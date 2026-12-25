@@ -53,6 +53,8 @@ const STALE_MANAGER_US: u64 = 3_000_000;
 // Cap a complete run/rest period without changing ordinary 500us seed budgets.
 const MAX_RUN_US: u64 = 5_000_000;
 const NO_PROGRESS_US: u64 = 5_000;
+const CALIBRATION_INTERVAL: u64 = 16;
+const WARMUP_SAMPLES: u32 = 6;
 // How long the manager waits in MEASURING for workers to report.
 // Was 50ms, which was too short when kernels take hundreds of ms; make it longer
 // and also extend dynamically in the run loop.
@@ -73,6 +75,19 @@ struct SharePlan {
     rest_wait_us: u64,
     #[allow(dead_code)]
     anchor_speed_us: u64,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum BatchMode {
+    Exclusive,
+    EqualOverlap,
+    WeightedOverlap,
+}
+
+struct LocalBatch {
+    id: u64,
+    overdraft_round: Option<u32>,
+    mode: BatchMode,
 }
 
 pub struct ContainerManager {
@@ -115,7 +130,12 @@ impl ContainerManager {
     ) -> Option<Self> {
         // Caller holds the registry transaction across election and publication.
         let idx = if config.sched_policy.is_time_sliced() {
-            Some(Self::register_global_slot(global, pid, generation)?)
+            Some(Self::register_global_slot(
+                global,
+                pid,
+                generation,
+                config.sched_policy,
+            )?)
         } else {
             None
         };
@@ -205,6 +225,7 @@ impl ContainerManager {
         global: &'static GlobalRegistry,
         pid: i32,
         generation: u32,
+        policy: SchedPolicy,
     ) -> Option<usize> {
         let now = monotonic_time_us();
         for (i, slot) in global.slots.iter().enumerate() {
@@ -217,6 +238,14 @@ impl ContainerManager {
             {
                 slot.pid.store(pid, Ordering::Relaxed);
                 slot.generation.store(generation, Ordering::Relaxed);
+                slot.dynamic_generation.store(
+                    if policy == SchedPolicy::Dynamic {
+                        generation
+                    } else {
+                        0
+                    },
+                    Ordering::Relaxed,
+                );
                 slot.avg_kernel_time
                     .store(DEFAULT_AVG_US, Ordering::Relaxed);
                 slot.last_heartbeat.store(now, Ordering::Relaxed);
@@ -268,18 +297,27 @@ impl ContainerManager {
             }
             return;
         }
+        let mut samples = 0u32;
         while !self.stopped.load(Ordering::Acquire)
             && self.honor_fixed_rest_wait()
             && self.wait_for_global_turn()
         {
             let plan = self.calculate_fair_share();
-            let (duration, tokens) = self.run_local_round(&plan);
+            let Ok(batch) = self.start_next_batch(plan.tokens) else {
+                break;
+            };
+            let (duration, tokens) = self.measure_local_batch(&plan, &batch);
             if self.stopped.load(Ordering::Acquire) {
                 break;
             }
-            self.update_local_stats(duration, tokens);
+            if duration != 0
+                && (batch.mode != BatchMode::WeightedOverlap || samples < WARMUP_SAMPLES)
+            {
+                self.update_local_stats(duration, tokens);
+                samples = samples.saturating_add(1);
+            }
             self.schedule_rest_wait(plan.rest_wait_us);
-            if !self.pass_baton() {
+            if batch.mode == BatchMode::Exclusive && !self.pass_baton() {
                 break;
             }
         }
@@ -409,6 +447,11 @@ impl ContainerManager {
                 .is_active
                 .store(2, Ordering::Release);
         }
+        self.pass_baton_locked(my_idx);
+        true
+    }
+
+    fn pass_baton_locked(&self, my_idx: usize) {
         let now = monotonic_time_us();
         let mut next = MAX_MANAGERS;
         // Slots already form a bounded set: round-robin scanning needs no queue
@@ -434,7 +477,6 @@ impl ContainerManager {
         self.global.lock_owner.store(next as u32, Ordering::Release);
         self.global.signal_counter.fetch_add(1, Ordering::Release);
         futex::wake_all(&self.global.signal_counter);
-        true
     }
 
     fn calculate_fair_share(&self) -> SharePlan {
@@ -455,6 +497,10 @@ impl ContainerManager {
 
         let my_time = self.current_avg_us.max(1);
         // Resource validation guarantees an integer percentage in [1, 100].
+        let group = self.dynamic_group();
+        let scale = group.map_or(self.token_scale, |(count, _)| {
+            self.token_scale * 100.0 / (count as f64 * highest_priority)
+        });
         let prio_for_tokens = self.compute_limit;
 
         // Base tokens before scaling (used for time budgeting and averaging).
@@ -464,7 +510,11 @@ impl ContainerManager {
         base_tokens = base_tokens.clamp(MIN_TOKENS, MAX_TOKENS);
 
         // Apply scaling for how many tokens we allow to launch.
-        let mut tokens = (base_tokens as f64 * self.token_scale) as u64;
+        let mut tokens = if group.is_some() {
+            (raw_tokens * scale).ceil() as u64
+        } else {
+            (base_tokens as f64 * scale) as u64
+        };
         tokens = tokens.clamp(MIN_TOKENS, MAX_TOKENS);
 
         let priority_span = if self.sched_policy.is_fixed() {
@@ -472,7 +522,7 @@ impl ContainerManager {
         } else {
             highest_priority
         };
-        let unbounded_unit = anchor_speed_us as f64 * self.token_scale;
+        let unbounded_unit = anchor_speed_us as f64 * scale;
         let unit_us = unbounded_unit.min(MAX_RUN_US as f64 / priority_span);
         if unit_us < unbounded_unit {
             tokens = ((prio_for_tokens * unit_us / my_time as f64).ceil() as u64)
@@ -500,7 +550,7 @@ impl ContainerManager {
             my_time,
             self.compute_limit,
             base_tokens,
-            self.token_scale,
+            scale,
             tokens,
             timeout_us / 1000,
             rest_wait_us / 1000
@@ -515,13 +565,70 @@ impl ContainerManager {
         }
     }
 
-    fn start_local_batch(&self, batch_id: u64, tokens: u64) -> Result<Option<u32>, ()> {
-        let Some(_guard) = self.transaction() else {
-            return Err(());
-        };
-        if !self.has_turn() {
-            return Err(());
+    fn start_next_batch(&self, tokens: u64) -> Result<LocalBatch, ()> {
+        let batch = self
+            .local
+            .batch_id
+            .load(Ordering::Acquire)
+            .wrapping_add(1)
+            .max(1);
+        self.start_local_batch(batch, tokens)
+    }
+
+    /// A resting fixed manager or a lease without a matching dynamic marker keeps turns exclusive.
+    fn dynamic_group(&self) -> Option<(usize, bool)> {
+        let mut peers = 0;
+        let mut unequal = false;
+        for slot in &self.global.slots {
+            if slot.is_active.load(Ordering::Acquire) != 0 {
+                let generation = slot.dynamic_generation.load(Ordering::Relaxed);
+                if generation == 0 || generation != slot.generation.load(Ordering::Relaxed) {
+                    return None;
+                }
+                let weight = slot.compute_limit.load(Ordering::Relaxed);
+                unequal |= weight != self.compute_limit as u64;
+                peers += 1;
+            }
         }
+        (peers > 1).then_some((peers, unequal))
+    }
+
+    fn overlapping_peer(&self, my_idx: usize) -> bool {
+        let now = monotonic_time_us();
+        self.global.slots.iter().enumerate().any(|(idx, slot)| {
+            let pending = self.global.queue[idx].load(Ordering::Relaxed);
+            idx != my_idx
+                && pending != 0
+                && slot.is_active.load(Ordering::Relaxed) == 1
+                && pending == slot.generation.load(Ordering::Relaxed)
+                && heartbeat_is_fresh(
+                    now,
+                    slot.last_heartbeat.load(Ordering::Relaxed),
+                    STALE_MANAGER_US,
+                )
+        })
+    }
+
+    /// Unequal groups periodically measure an isolated batch to avoid charging peers' contention.
+    fn start_local_batch(&self, batch_id: u64, tokens: u64) -> Result<LocalBatch, ()> {
+        let my_idx = self.my_global_idx.ok_or(())?;
+        let (_guard, mode) = loop {
+            let guard = self.transaction().ok_or(())?;
+            if !self.has_turn() {
+                return Err(());
+            }
+            match self.dynamic_group() {
+                Some((_, false)) => break (guard, BatchMode::EqualOverlap),
+                Some((_, true)) if !batch_id.is_multiple_of(CALIBRATION_INTERVAL) => {
+                    break (guard, BatchMode::WeightedOverlap);
+                }
+                _ if !self.overlapping_peer(my_idx) => break (guard, BatchMode::Exclusive),
+                _ => (),
+            }
+            self.heartbeat_locked();
+            drop(guard);
+            thread::sleep(Duration::from_micros(200));
+        };
         self.local.state.store(STATE_IDLE, Ordering::Release);
         self.local.tokens_remaining.close();
         let round = self.local.overdraft_pool.begin_round();
@@ -539,20 +646,21 @@ impl ContainerManager {
         }
         self.local.state.store(STATE_RUNNING, Ordering::Release);
         futex::wake_all(&self.local.state);
-        Ok(round)
+        if mode != BatchMode::Exclusive {
+            self.global.queue[my_idx].store(self.generation, Ordering::Relaxed);
+            self.pass_baton_locked(my_idx);
+        }
+        Ok(LocalBatch {
+            id: batch_id,
+            overdraft_round: round,
+            mode,
+        })
     }
 
-    fn run_local_round(&self, plan: &SharePlan) -> (u64, u64) {
+    /// Once admitted, a batch belongs to its manager lease even after the next group starts.
+    fn measure_local_batch(&self, plan: &SharePlan, running: &LocalBatch) -> (u64, u64) {
         let start = Instant::now();
-        let batch = self
-            .local
-            .batch_id
-            .load(Ordering::Acquire)
-            .wrapping_add(1)
-            .max(1);
-        let Ok(overdraft_round) = self.start_local_batch(batch, plan.tokens) else {
-            return (0, 0);
-        };
+        let batch = running.id;
         let mut last_progress = start;
         let mut last_observation = start;
         let mut timely_observations = true;
@@ -589,7 +697,7 @@ impl ContainerManager {
             let Some(_guard) = self.transaction() else {
                 return (0, 0);
             };
-            if !self.has_turn() {
+            if self.local.batch_id.load(Ordering::Acquire) != batch {
                 return (0, 0);
             }
             let remaining = self.local.tokens_remaining.close();
@@ -629,7 +737,7 @@ impl ContainerManager {
         let Some(_guard) = self.transaction() else {
             return (0, 0);
         };
-        if !self.has_turn() {
+        if self.local.batch_id.load(Ordering::Acquire) != batch {
             return (0, 0);
         }
         // Read the completed reports before publishing IDLE, which permits
@@ -650,8 +758,13 @@ impl ContainerManager {
             (0, 0)
         };
         self.local.state.store(STATE_IDLE, Ordering::Release);
+        if running.mode != BatchMode::Exclusive
+            && let Some(idx) = self.my_global_idx
+        {
+            self.global.queue[idx].store(0, Ordering::Relaxed);
+        }
         if self.sched_policy == SchedPolicy::Overdraft
-            && let Some(round) = overdraft_round
+            && let Some(round) = running.overdraft_round
         {
             self.local.overdraft_pool.open_idle(round);
         }
@@ -795,17 +908,23 @@ impl ContainerManager {
         let Ok(_guard) = registry.lock() else {
             return;
         };
-        if !self.is_current() || !self.has_turn() {
+        if !self.is_current() {
             return;
         }
-        let new_avg = duration_us / tokens;
+        let new_avg = duration_us as f64 / tokens as f64;
         // Clamp swings but allow faster adaptation.
         let lower = (self.current_avg_us / 4).max(1);
         let upper = self.current_avg_us.saturating_mul(4).max(1);
-        let clamped_avg = new_avg.clamp(lower, upper);
         let alpha = self.ema_alpha;
-        self.current_avg_us =
-            ((self.current_avg_us as f64 * (1.0 - alpha)) + (clamped_avg as f64 * alpha)) as u64;
+        let estimate = |avg: f64| {
+            self.current_avg_us as f64 * (1.0 - alpha)
+                + avg.clamp(lower as f64, upper as f64) * alpha
+        };
+        self.current_avg_us = if self.dynamic_group().is_some() {
+            estimate(new_avg).round() as u64
+        } else {
+            estimate(new_avg.floor()) as u64
+        };
 
         self.global.slots[my_idx]
             .avg_kernel_time

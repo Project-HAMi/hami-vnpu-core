@@ -1,5 +1,14 @@
 use super::*;
 
+impl ContainerManager {
+    fn run_local_round(&self, plan: &SharePlan) -> (u64, u64) {
+        let Ok(batch) = self.start_next_batch(plan.tokens) else {
+            return (0, 0);
+        };
+        self.measure_local_batch(plan, &batch)
+    }
+}
+
 #[test]
 fn lease_cleanup_clears_only_its_own_ready_publication() {
     let m = manager(50.0, false, 500);
@@ -567,6 +576,168 @@ fn new_leased_manager(global: &'static GlobalRegistry, local: &'static LocalCont
     drop(guard);
     result
 }
+
+fn peer(global: &'static GlobalRegistry, policy: SchedPolicy, weight: u32) -> ContainerManager {
+    let local = Box::leak(Box::new(unsafe {
+        std::mem::zeroed::<LocalContainerShmem>()
+    }));
+    let config = ManagerConfig {
+        global_shm_path: String::new(),
+        local_shm_path: String::new(),
+        compute_limit: weight,
+        spatial_groups: None,
+        memory_limit_mb: 4096,
+        sched_policy: policy,
+        physical_device_id: None,
+        overdraft: crate::config::OverdraftConfig {
+            limit: 10,
+            timeout_us: 5000,
+            poll_interval_us: 1000,
+        },
+    };
+    new_leased_manager(global, local, 1000 + weight as i32, config).unwrap()
+}
+
+#[test]
+fn dynamic_groups_open_one_weighted_batch_each_before_any_group_finishes() {
+    let global = Box::leak(Box::new(unsafe { std::mem::zeroed::<GlobalRegistry>() }));
+    let groups = [10, 30, 60].map(|weight| peer(global, SchedPolicy::Dynamic, weight));
+    for (idx, m) in groups.iter().enumerate() {
+        assert!(m.has_turn(), "group {idx} blocked by an unfinished peer");
+        let tokens = m.calculate_fair_share().tokens;
+        m.start_local_batch(1, tokens).unwrap();
+        assert!(!m.has_turn());
+        assert!(m.start_local_batch(2, tokens).is_err());
+    }
+    assert!(groups[0].has_turn());
+    for (m, budget) in groups.iter().zip([556, 1667, 3334]) {
+        assert_eq!(m.local.state.load(Ordering::Acquire), STATE_RUNNING);
+        assert_eq!(m.local.tokens_remaining.remaining(), budget);
+    }
+}
+
+#[test]
+fn scaling_dynamic_weights_preserves_batch_sizes() {
+    for weights in [[1, 1, 1], [33, 33, 33], [1, 3, 6], [10, 30, 60]] {
+        let global = Box::leak(Box::new(unsafe { std::mem::zeroed::<GlobalRegistry>() }));
+        let groups = weights.map(|weight| peer(global, SchedPolicy::Dynamic, weight));
+        let expected = if weights[0] == weights[2] {
+            [3334; 3]
+        } else {
+            [556, 1667, 3334]
+        };
+        assert_eq!(
+            groups.each_ref().map(|m| m.calculate_fair_share().tokens),
+            expected
+        );
+    }
+}
+
+#[test]
+fn isolated_sample_waits_for_earlier_grants_to_close() {
+    let global = Box::leak(Box::new(unsafe { std::mem::zeroed::<GlobalRegistry>() }));
+    let a = peer(global, SchedPolicy::Dynamic, 10);
+    let mut b = peer(global, SchedPolicy::Dynamic, 30);
+    b.registry = a.registry.clone();
+    let plan = a.calculate_fair_share();
+    let batch = a.start_next_batch(plan.tokens).unwrap();
+    assert!(b.has_turn());
+    b.local.manager_heartbeat.store(0, Ordering::Release);
+    thread::scope(|scope| {
+        let next = scope.spawn(|| b.start_local_batch(CALIBRATION_INTERVAL, 100));
+        wait_until(|| b.local.manager_heartbeat.load(Ordering::Acquire) != 0);
+        assert_eq!(b.local.state.load(Ordering::Acquire), STATE_IDLE);
+        a.local.tokens_remaining.close();
+        a.measure_local_batch(&plan, &batch);
+        let sample = next.join().unwrap().unwrap();
+        assert!(sample.mode == BatchMode::Exclusive);
+        assert!(b.has_turn());
+    });
+}
+
+#[test]
+fn dynamic_batch_finishes_and_updates_timing_after_handoff() {
+    let global = Box::leak(Box::new(unsafe { std::mem::zeroed::<GlobalRegistry>() }));
+    let mut a = peer(global, SchedPolicy::Dynamic, 10);
+    let b = peer(global, SchedPolicy::Dynamic, 30);
+    let plan = a.calculate_fair_share();
+    let batch = a.start_next_batch(plan.tokens).unwrap();
+    assert!(b.has_turn());
+    let heartbeat = global.lock_timestamp.load(Ordering::Acquire);
+    a.local.active_workers.store(1, Ordering::Release);
+    a.local.reports[0].occupied.store(1, Ordering::Release);
+    a.local.tokens_remaining.close();
+    let sample = thread::scope(|scope| {
+        let run = scope.spawn(|| a.measure_local_batch(&plan, &batch));
+        wait_until(|| a.local.state.load(Ordering::Acquire) == STATE_MEASURING);
+        report_tokens(&a, 0, batch.id, monotonic_time_us(), 2500, plan.tokens);
+        run.join().unwrap()
+    });
+    assert_eq!(sample, (2500, plan.tokens));
+    a.update_local_stats(sample.0, sample.1);
+    assert!(a.current_avg_us < DEFAULT_AVG_US);
+    assert_eq!(a.local.state.load(Ordering::Acquire), STATE_IDLE);
+    assert_eq!(global.lock_timestamp.load(Ordering::Acquire), heartbeat);
+    assert!(b.has_turn());
+}
+
+#[test]
+fn stale_dynamic_marker_does_not_enable_overlap_on_slot_reuse() {
+    let global = Box::leak(Box::new(unsafe { std::mem::zeroed::<GlobalRegistry>() }));
+    let a = peer(global, SchedPolicy::Dynamic, 10);
+    let b = peer(global, SchedPolicy::Dynamic, 30);
+    let idx = b.my_global_idx.unwrap();
+    global.slots[idx].generation.fetch_add(1, Ordering::Release);
+    a.start_local_batch(1, 10).unwrap();
+    assert!(a.has_turn());
+}
+
+#[test]
+fn late_completion_cannot_clear_a_replacement_grant() {
+    let global = Box::leak(Box::new(unsafe { std::mem::zeroed::<GlobalRegistry>() }));
+    let a = peer(global, SchedPolicy::Dynamic, 33);
+    let b = peer(global, SchedPolicy::Dynamic, 33);
+    let plan = a.calculate_fair_share();
+    let batch = a.start_next_batch(plan.tokens).unwrap();
+    assert!(b.has_turn());
+    let local = a.local;
+    let idx = a.my_global_idx.unwrap();
+    let successor = a.generation + 1;
+    local.manager_generation.store(successor, Ordering::Release);
+    global.slots[idx]
+        .generation
+        .store(successor, Ordering::Release);
+    global.slots[idx]
+        .dynamic_generation
+        .store(successor, Ordering::Release);
+    global.queue[idx].store(successor, Ordering::Release);
+    local.batch_id.store(batch.id + 1, Ordering::Release);
+    assert!(local.tokens_remaining.open(batch.id + 1, 42));
+    assert_eq!(a.measure_local_batch(&plan, &batch), (0, 0));
+    drop(a);
+    assert_eq!(local.tokens_remaining.remaining(), 42);
+    assert_eq!(global.queue[idx].load(Ordering::Acquire), successor);
+    assert!(b.has_turn());
+}
+
+#[test]
+fn mixed_policies_keep_exclusive_turns() {
+    for policy in [SchedPolicy::Fixed, SchedPolicy::Overdraft] {
+        let global = Box::leak(Box::new(unsafe { std::mem::zeroed::<GlobalRegistry>() }));
+        let a = peer(global, SchedPolicy::Dynamic, 20);
+        let b = peer(global, SchedPolicy::Dynamic, 30);
+        let other = peer(global, policy, 50);
+        if policy == SchedPolicy::Fixed {
+            global.slots[other.my_global_idx.unwrap()]
+                .is_active
+                .store(2, Ordering::Release);
+        }
+        a.start_local_batch(1, 10).unwrap();
+        assert!(a.has_turn());
+        assert!(b.start_local_batch(1, 10).is_err());
+    }
+}
+
 fn global_snapshot(global: &GlobalRegistry) -> Vec<u64> {
     let mut values = vec![global.lock_owner.load(Ordering::Acquire) as u64,
         global.lock_timestamp.load(Ordering::Acquire),

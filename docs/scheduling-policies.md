@@ -23,7 +23,11 @@ Participating local SHM groups share a global scheduling rotation. Each physical
 
 For three continuously active groups configured as `10`, `30`, and `60`, those values request relative scheduling shares of `1:3:6`. They do not promise that each group stays below 10%, 30%, or 60% of the device at every moment. A lone active group may use more than its configured fraction. The numbers need not sum to `100`; they must each remain in `1..100`.
 
-Changing all weights by the same factor preserves the intended proportions but also changes admission batch sizes, so it need not produce identical scheduling behavior. Choose one consistent scale for comparable workloads.
+When a card has multiple time-sliced groups and all support concurrent Dynamic scheduling, each manager passes the turn as soon as it issues its tickets. Groups can submit concurrently. Each group must finish its own batch and wait for its next turn before receiving more tickets. Other groups can run while an idle group waits for work.
+
+In this mode, the highest weight receives a base budget of `100 / group count`. Other groups receive proportional budgets. The manager then adjusts for kernel timings and `NPU_TOKEN_SCALE`. With the same workload, `1/3/6` and `10/30/60` therefore target the same batch sizes. When weights differ, each group uses an exclusive batch every 16 turns to calibrate timing after warmup, reducing the effect of contention on future budgets.
+
+A single time-sliced group or a rotation that includes `fixed`, `overdraft`, or an older manager without concurrent scheduling keeps the turn until measurement finishes.
 
 Time-based policies gate intercepted submissions; they do not interrupt an already running kernel. Long kernels and heterogeneous submission paths can therefore affect sharing accuracy and the time another group waits.
 

@@ -21,6 +21,8 @@ pub struct GlobalManagerSlot {
     pub avg_kernel_time: AtomicU64,
     pub last_heartbeat: AtomicU64, // CLOCK_MONOTONIC microseconds
     pub is_active: AtomicU32,
+    // Former padding identifies a dynamic lease without matching a legacy slot on reuse.
+    pub dynamic_generation: AtomicU32,
     pub compute_limit: AtomicU64,
 }
 
@@ -31,6 +33,7 @@ pub struct GlobalRegistry {
 
     pub queue_head: AtomicU32,
     pub queue_tail: AtomicU32,
+    // Each former queue entry holds the generation of an unfinished early handoff.
     pub queue: [AtomicU32; MAX_MANAGERS],
 
     pub slots: [GlobalManagerSlot; MAX_MANAGERS],
