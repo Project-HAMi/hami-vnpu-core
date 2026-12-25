@@ -25,7 +25,9 @@ For three continuously active groups configured as `10`, `30`, and `60`, those v
 
 When a card has multiple time-sliced groups and all support concurrent Dynamic scheduling, each manager passes the turn as soon as it issues its tickets. Groups can submit concurrently. Each group must finish its own batch and wait for its next turn before receiving more tickets. Other groups can run while an idle group waits for work.
 
-If a manager stops sending heartbeats for more than one second after handing off an unfinished batch, peers retire that manager's registration when checking the batch or passing the turn.
+If a manager stops sending heartbeats for more than one second after handing off an unfinished batch, peers remove it from rotation. Other groups can keep submitting. They skip calibration and timing updates during takeover, since a surviving worker can still be inside a native call.
+
+The successor reuses its predecessor's slot and checks the group's outstanding calls. Without a successor, the slot reservation and calibration pause expire 3.5 seconds after the last heartbeat. This covers the three-second election delay and one supervisor poll.
 
 In this mode, the highest weight receives a base budget of `100 / group count`. Other groups receive proportional budgets. The manager then adjusts for kernel timings and `NPU_TOKEN_SCALE`. With the same workload, `1/3/6` and `10/30/60` therefore target the same batch sizes. When weights differ, each group uses an exclusive batch every 16 turns to calibrate timing after warmup, reducing the effect of contention on future budgets.
 

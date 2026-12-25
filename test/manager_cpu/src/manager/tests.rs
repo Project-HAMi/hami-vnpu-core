@@ -656,10 +656,13 @@ fn isolated_sample_waits_for_earlier_grants_to_close() {
 }
 
 #[test]
-fn orphaned_handoff_is_retired_before_calibration() {
+fn orphaned_handoff_releases_the_turn_but_defers_calibration() {
     let global = Box::leak(Box::new(unsafe { std::mem::zeroed::<GlobalRegistry>() }));
     let [a, b, c] = [10, 30, 60].map(|weight| peer(global, SchedPolicy::Dynamic, weight));
-    a.start_next_batch(100).unwrap();
+    let first = a.start_next_batch(100).unwrap();
+    a.local.procs[1].pending_launches.store(1, Ordering::Release);
+    let pool = &a.local.tokens_remaining;
+    assert!(pool.try_acquire(pool.snapshot(), first.id));
     let idx = a.my_global_idx.unwrap();
     assert!(b.has_turn());
     assert_eq!(global.queue[idx].load(Ordering::Acquire), a.generation);
@@ -674,14 +677,67 @@ fn orphaned_handoff_is_retired_before_calibration() {
         .start_local_batch(CALIBRATION_INTERVAL, plan.tokens)
         .unwrap();
     assert!(start.elapsed() < Duration::from_micros(GLOBAL_WATCHDOG_TIMEOUT_US));
-    assert!(sample.mode == BatchMode::Exclusive);
+    assert!(sample.mode == BatchMode::WeightedOverlap);
+    assert!(sample.skip_sample);
     assert_eq!(global.slots[idx].is_active.load(Ordering::Acquire), 0);
     assert_eq!(global.queue[idx].load(Ordering::Acquire), 0);
     assert!(!a.update_heartbeat());
     b.local.tokens_remaining.close();
     b.measure_local_batch(&plan, &sample);
-    assert!(b.pass_baton());
     assert!(c.has_turn());
+    let next = c.start_local_batch(CALIBRATION_INTERVAL, 10).unwrap();
+    assert!(next.mode == BatchMode::WeightedOverlap && next.skip_sample);
+    assert!(b.has_turn());
+}
+
+#[test]
+fn published_pending_call_survives_owner_timeout_and_expires_without_takeover() {
+    let global = Box::leak(Box::new(unsafe { std::mem::zeroed::<GlobalRegistry>() }));
+    let [a, b, c] = [10, 30, 60].map(|weight| peer(global, SchedPolicy::Dynamic, weight));
+    let idx = a.my_global_idx.unwrap();
+    a.local.procs[1].pending_launches.store(1, Ordering::Release);
+    global.set_pending_launches(idx, true);
+    let stale = monotonic_time_us() - GLOBAL_WATCHDOG_TIMEOUT_US - 1;
+    global.slots[idx].last_heartbeat.store(stale, Ordering::Release);
+    global.lock_timestamp.store(stale, Ordering::Release);
+    assert!(b.wait_for_global_turn());
+    assert_eq!(global.slots[idx].is_active.load(Ordering::Acquire), 0);
+    let plan = b.calculate_fair_share();
+    let batch = b.start_local_batch(CALIBRATION_INTERVAL, plan.tokens).unwrap();
+    assert!(batch.mode == BatchMode::WeightedOverlap && batch.skip_sample);
+    b.local.tokens_remaining.close();
+    b.measure_local_batch(&plan, &batch);
+    assert!(c.has_turn());
+    global.slots[idx].last_heartbeat.store(
+        monotonic_time_us() - crate::config::CALIBRATION_RECOVERY_US - 1,
+        Ordering::Release,
+    );
+    let batch = c.start_local_batch(CALIBRATION_INTERVAL, 10).unwrap();
+    assert!(batch.mode == BatchMode::Exclusive && !batch.skip_sample);
+}
+
+#[test]
+fn unrelated_registration_cannot_clear_a_recovering_groups_marker() {
+    let global = Box::leak(Box::new(unsafe { std::mem::zeroed::<GlobalRegistry>() }));
+    let a = peer(global, SchedPolicy::Dynamic, 60);
+    let idx = a.my_global_idx.unwrap();
+    a.start_next_batch(100).unwrap();
+    global.slots[idx].last_heartbeat.store(
+        monotonic_time_us() - GLOBAL_WATCHDOG_TIMEOUT_US - 1,
+        Ordering::Release,
+    );
+    global.retire_manager(idx);
+    let other = peer(global, SchedPolicy::Dynamic, 30);
+    assert_ne!(other.my_global_idx, Some(idx));
+    assert!(global.has_pending_launches());
+    global.slots[idx].last_heartbeat.store(
+        monotonic_time_us() - crate::config::CALIBRATION_RECOVERY_US - 1,
+        Ordering::Release,
+    );
+    let later = peer(global, SchedPolicy::Dynamic, 10);
+    assert_eq!(later.my_global_idx, Some(idx));
+    assert!(!global.has_pending_launches());
+    assert!(later.is_current());
 }
 
 #[test]
@@ -802,7 +858,7 @@ fn report_timeout_defers_a_waiting_calibration() {
 }
 
 #[test]
-fn pending_markers_ignore_inactive_slots_and_reset_on_reuse() {
+fn pending_markers_ignore_expired_slots_and_reset_on_reuse() {
     let global = Box::leak(Box::new(unsafe { std::mem::zeroed::<GlobalRegistry>() }));
     for idx in [0, 31, 32, 63] {
         global.slots[idx].generation.store(1, Ordering::Relaxed);

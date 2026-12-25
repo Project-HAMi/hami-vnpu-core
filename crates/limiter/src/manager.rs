@@ -129,13 +129,26 @@ impl ContainerManager {
         registry: Arc<RegistryLock>,
         generation: u32,
     ) -> Option<Self> {
-        // Caller holds the registry transaction across election and publication.
+        Self::new_with_predecessor(global, local, pid, config, registry, generation, None)
+    }
+
+    /// The supervisor holds the registry lock across election and publication.
+    pub(crate) fn new_with_predecessor(
+        global: &'static GlobalRegistry,
+        local: &'static LocalContainerShmem,
+        pid: i32,
+        config: ManagerConfig,
+        registry: Arc<RegistryLock>,
+        generation: u32,
+        predecessor: Option<usize>,
+    ) -> Option<Self> {
         let idx = if config.sched_policy.is_time_sliced() {
             Some(Self::register_global_slot(
                 global,
                 pid,
                 generation,
                 config.sched_policy,
+                predecessor,
             )?)
         } else {
             None
@@ -231,16 +244,21 @@ impl ContainerManager {
         pid: i32,
         generation: u32,
         policy: SchedPolicy,
+        predecessor: Option<usize>,
     ) -> Option<usize> {
         let now = monotonic_time_us();
         for (i, slot) in global.slots.iter().enumerate() {
-            if slot.is_active.load(Ordering::Acquire) == 0
-                || !heartbeat_is_fresh(
+            let available = match predecessor {
+                Some(previous) => previous == i,
+                None if slot.is_active.load(Ordering::Acquire) == 0 => !global.recovering(i, now),
+                None if slot.is_dynamic() => !slot.within_recovery_window(now),
+                None => !heartbeat_is_fresh(
                     now,
                     slot.last_heartbeat.load(Ordering::Acquire),
                     STALE_MANAGER_US,
-                )
-            {
+                ),
+            };
+            if available {
                 slot.pid.store(pid, Ordering::Relaxed);
                 slot.generation.store(generation, Ordering::Relaxed);
                 slot.dynamic_generation.store(
@@ -254,6 +272,7 @@ impl ContainerManager {
                 slot.avg_kernel_time
                     .store(DEFAULT_AVG_US, Ordering::Relaxed);
                 slot.last_heartbeat.store(now, Ordering::Relaxed);
+                global.queue[i].store(0, Ordering::Relaxed);
                 slot.is_active.store(1, Ordering::Release);
                 return Some(i);
             }
@@ -415,8 +434,7 @@ impl ContainerManager {
         {
             return false;
         }
-        slot.is_active.store(0, Ordering::Release);
-        self.global.queue[index].store(0, Ordering::Relaxed);
+        self.global.retire_manager(index);
         true
     }
 
@@ -445,9 +463,7 @@ impl ContainerManager {
                 );
                 if !active || stale {
                     if active {
-                        self.global.slots[owner]
-                            .is_active
-                            .store(0, Ordering::Release);
+                        self.global.retire_manager(owner);
                     }
                     self.global
                         .lock_owner
@@ -500,7 +516,7 @@ impl ContainerManager {
                 slot.last_heartbeat.load(Ordering::Acquire),
                 STALE_MANAGER_US,
             ) {
-                slot.is_active.store(0, Ordering::Release);
+                self.global.retire_manager(index);
             } else if slot.is_active.load(Ordering::Acquire) == 1 {
                 next = index;
                 break;
@@ -625,13 +641,18 @@ impl ContainerManager {
         (peers > 1).then_some((peers, unequal))
     }
 
+    /// Retry the decision after retiring a peer so the new pending marker applies immediately.
     fn overlapping_peer_locked(&self, my_idx: usize) -> bool {
         let now = monotonic_time_us();
         self.global.slots.iter().enumerate().any(|(idx, slot)| {
-            idx != my_idx
-                && slot.is_active.load(Ordering::Relaxed) == 1
-                && self.pending_handoff(idx)
-                && !self.retire_stale_handoff_locked(idx, now)
+            if idx == my_idx
+                || slot.is_active.load(Ordering::Relaxed) != 1
+                || !self.pending_handoff(idx)
+            {
+                return false;
+            }
+            self.retire_stale_handoff_locked(idx, now);
+            true
         })
     }
 

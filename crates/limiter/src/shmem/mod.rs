@@ -31,12 +31,20 @@ impl GlobalManagerSlot {
         let generation = self.dynamic_generation.load(Ordering::Relaxed);
         generation != 0 && generation == self.generation.load(Ordering::Relaxed)
     }
+
+    pub(crate) fn within_recovery_window(&self, now: u64) -> bool {
+        heartbeat_is_fresh(
+            now,
+            self.last_heartbeat.load(Ordering::Acquire),
+            crate::config::CALIBRATION_RECOVERY_US,
+        )
+    }
 }
 
 #[repr(C)]
 pub struct GlobalRegistry {
     pub lock_owner: AtomicU32,
-    // Two former padding words flag managers with native calls outstanding after batch close.
+    // Two former padding words flag outstanding calls and unconfirmed Dynamic retirements.
     pending_low: AtomicU32,
     pub lock_timestamp: AtomicU64,
 
@@ -52,7 +60,7 @@ pub struct GlobalRegistry {
 }
 
 impl GlobalRegistry {
-    /// Registration and batch close publish under the registry lock.
+    /// Registration, batch close and retirement publish under the registry lock.
     pub(crate) fn set_pending_launches(&self, index: usize, pending: bool) {
         let word = if index < 32 {
             &self.pending_low
@@ -67,14 +75,41 @@ impl GlobalRegistry {
         }
     }
 
+    /// A lost Dynamic manager cannot confirm that its surviving workers have drained.
+    pub(crate) fn retire_manager(&self, index: usize) {
+        let slot = &self.slots[index];
+        if slot.is_dynamic() {
+            self.set_pending_launches(index, true);
+        }
+        slot.is_active.store(0, Ordering::Release);
+        self.queue[index].store(0, Ordering::Relaxed);
+    }
+
+    fn pending_mask(&self) -> u64 {
+        u64::from(self.pending_low.load(Ordering::Relaxed))
+            | (u64::from(self.pending_high.load(Ordering::Relaxed)) << 32)
+    }
+
+    /// Preserve an evicted group's marker until takeover or the end of its election window.
+    pub(crate) fn recovering(&self, index: usize, now: u64) -> bool {
+        let slot = &self.slots[index];
+        self.pending_mask() & (1 << index) != 0
+            && slot.is_dynamic()
+            && slot.within_recovery_window(now)
+    }
+
     pub(crate) fn has_pending_launches(&self) -> bool {
-        let mut mask = u64::from(self.pending_low.load(Ordering::Relaxed))
-            | (u64::from(self.pending_high.load(Ordering::Relaxed)) << 32);
+        let mut mask = self.pending_mask();
         while mask != 0 {
-            let slot = &self.slots[mask.trailing_zeros() as usize];
-            if slot.is_active.load(Ordering::Acquire) == 1 && slot.is_dynamic() {
+            let idx = mask.trailing_zeros() as usize;
+            let slot = &self.slots[idx];
+            if slot.is_dynamic()
+                && (slot.is_active.load(Ordering::Acquire) == 1
+                    || slot.within_recovery_window(monotonic_time_us()))
+            {
                 return true;
             }
+            self.set_pending_launches(idx, false);
             mask &= mask - 1;
         }
         false
