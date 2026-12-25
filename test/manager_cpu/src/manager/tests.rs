@@ -738,6 +738,94 @@ fn returning_the_turn_does_not_restart_the_orphan_watchdog() {
 }
 
 #[test]
+fn pending_launch_defers_calibration_across_partial_batches() {
+    let global = Box::leak(Box::new(unsafe { std::mem::zeroed::<GlobalRegistry>() }));
+    let a = peer(global, SchedPolicy::Dynamic, 10);
+    let b = peer(global, SchedPolicy::Dynamic, 30);
+    let pending = &a.local.procs[0].pending_launches;
+    let pool = &a.local.tokens_remaining;
+    let plan = a.calculate_fair_share();
+    let first = a.start_next_batch(plan.tokens).unwrap();
+    pending.store(1, Ordering::Release);
+    assert!(pool.try_acquire(pool.snapshot(), first.id));
+    assert_eq!(a.measure_local_batch(&plan, &first), (0, 0));
+    for round in 1..=2 {
+        let other = b.calculate_fair_share();
+        let batch = b
+            .start_local_batch(CALIBRATION_INTERVAL * round, other.tokens)
+            .unwrap();
+        assert!(batch.mode == BatchMode::WeightedOverlap);
+        assert!(batch.skip_sample);
+        assert!(a.has_turn());
+        b.local.active_workers.store(1, Ordering::Release);
+        b.local.reports[0].occupied.store(1, Ordering::Release);
+        b.local.tokens_remaining.close();
+        let sample = thread::scope(|scope| {
+            let run = scope.spawn(|| b.measure_local_batch(&other, &batch));
+            wait_until(|| b.local.state.load(Ordering::Acquire) == STATE_MEASURING);
+            report_tokens(&b, 0, batch.id, monotonic_time_us(), 2500, other.tokens);
+            run.join().unwrap()
+        });
+        assert_eq!(sample, (0, 0));
+        if round == 2 {
+            pending.store(0, Ordering::Release);
+        }
+        assert_eq!(a.run_local_round(&plan), (0, 0));
+    }
+    let sample = b.start_local_batch(3 * CALIBRATION_INTERVAL, 100).unwrap();
+    assert!(sample.mode == BatchMode::Exclusive);
+    assert!(!sample.skip_sample);
+    assert!(b.has_turn());
+}
+
+#[test]
+fn report_timeout_defers_a_waiting_calibration() {
+    let global = Box::leak(Box::new(unsafe { std::mem::zeroed::<GlobalRegistry>() }));
+    let a = peer(global, SchedPolicy::Dynamic, 10);
+    let mut b = peer(global, SchedPolicy::Dynamic, 30);
+    b.registry = a.registry.clone();
+    let plan = a.calculate_fair_share();
+    let first = a.start_next_batch(plan.tokens).unwrap();
+    a.local.procs[1].pending_launches.store(1, Ordering::Release);
+    a.local.active_workers.store(1, Ordering::Release);
+    a.local.tokens_remaining.close();
+    b.local.manager_heartbeat.store(0, Ordering::Release);
+    thread::scope(|scope| {
+        let next = scope.spawn(|| b.start_local_batch(CALIBRATION_INTERVAL, 100));
+        wait_until(|| b.local.manager_heartbeat.load(Ordering::Acquire) != 0);
+        assert_eq!(a.measure_local_batch(&plan, &first), (0, 0));
+        let batch = next.join().unwrap().unwrap();
+        assert!(batch.mode == BatchMode::WeightedOverlap);
+        assert!(batch.skip_sample);
+        assert!(a.has_turn());
+    });
+}
+
+#[test]
+fn pending_markers_ignore_inactive_slots_and_reset_on_reuse() {
+    let global = Box::leak(Box::new(unsafe { std::mem::zeroed::<GlobalRegistry>() }));
+    for idx in [0, 31, 32, 63] {
+        global.slots[idx].generation.store(1, Ordering::Relaxed);
+        global.slots[idx]
+            .dynamic_generation
+            .store(1, Ordering::Relaxed);
+        global.slots[idx].is_active.store(1, Ordering::Release);
+        global.set_pending_launches(idx, true);
+    }
+    for idx in [0, 31, 32, 63] {
+        assert!(global.has_pending_launches());
+        global.slots[idx].is_active.store(0, Ordering::Release);
+    }
+    assert!(!global.has_pending_launches());
+    let a = peer(global, SchedPolicy::Dynamic, 10);
+    assert_eq!(a.my_global_idx, Some(0));
+    assert!(!global.has_pending_launches());
+    global.slots[63].generation.store(2, Ordering::Relaxed);
+    global.slots[63].is_active.store(1, Ordering::Release);
+    assert!(!global.has_pending_launches());
+}
+
+#[test]
 fn partial_overlap_closes_without_requesting_a_discarded_measurement() {
     let global = Box::leak(Box::new(unsafe { std::mem::zeroed::<GlobalRegistry>() }));
     let a = peer(global, SchedPolicy::Dynamic, 33);

@@ -26,9 +26,18 @@ pub struct GlobalManagerSlot {
     pub compute_limit: AtomicU64,
 }
 
+impl GlobalManagerSlot {
+    pub(crate) fn is_dynamic(&self) -> bool {
+        let generation = self.dynamic_generation.load(Ordering::Relaxed);
+        generation != 0 && generation == self.generation.load(Ordering::Relaxed)
+    }
+}
+
 #[repr(C)]
 pub struct GlobalRegistry {
     pub lock_owner: AtomicU32,
+    // Two former padding words flag managers with native calls outstanding after batch close.
+    pending_low: AtomicU32,
     pub lock_timestamp: AtomicU64,
 
     pub queue_head: AtomicU32,
@@ -39,6 +48,37 @@ pub struct GlobalRegistry {
     pub slots: [GlobalManagerSlot; MAX_MANAGERS],
 
     pub signal_counter: AtomicU32,
+    pending_high: AtomicU32,
+}
+
+impl GlobalRegistry {
+    /// Registration and batch close publish under the registry lock.
+    pub(crate) fn set_pending_launches(&self, index: usize, pending: bool) {
+        let word = if index < 32 {
+            &self.pending_low
+        } else {
+            &self.pending_high
+        };
+        let bit = 1 << (index % 32);
+        if pending {
+            word.fetch_or(bit, Ordering::Relaxed);
+        } else {
+            word.fetch_and(!bit, Ordering::Relaxed);
+        }
+    }
+
+    pub(crate) fn has_pending_launches(&self) -> bool {
+        let mut mask = u64::from(self.pending_low.load(Ordering::Relaxed))
+            | (u64::from(self.pending_high.load(Ordering::Relaxed)) << 32);
+        while mask != 0 {
+            let slot = &self.slots[mask.trailing_zeros() as usize];
+            if slot.is_active.load(Ordering::Acquire) == 1 && slot.is_dynamic() {
+                return true;
+            }
+            mask &= mask - 1;
+        }
+        false
+    }
 }
 
 // =========================================================================================
@@ -194,6 +234,8 @@ pub struct ProcessSlot {
     pub pid: ProcessOwner, // container PID and lifetime; zero = free
     pub hbm_used: [AtomicU64; NPU_DEVICE_MAX], // per-device HBM bytes
     pub is_active: AtomicU32, // 1 = registered
+    // Former tail padding counts Dynamic submissions across contexts and batches.
+    pub pending_launches: AtomicU32,
 }
 
 // The device-plugin monitor reads ProcessSlot by hardcoded byte offsets; lock the layout
@@ -203,6 +245,7 @@ const _: () = {
     assert!(std::mem::offset_of!(ProcessSlot, pid) == 0);
     assert!(std::mem::offset_of!(ProcessSlot, hbm_used) == 8);
     assert!(std::mem::offset_of!(ProcessSlot, is_active) == 72);
+    assert!(std::mem::offset_of!(ProcessSlot, pending_launches) == 76);
 };
 
 #[repr(C)]
@@ -248,9 +291,21 @@ pub struct LocalContainerShmem {
     pub admitted_tokens: [AtomicU64; MAX_WORKERS],
 }
 
+impl LocalContainerShmem {
+    pub(crate) fn has_pending_launches(&self) -> bool {
+        self.procs
+            .iter()
+            .any(|slot| slot.pending_launches.load(Ordering::Acquire) != 0)
+    }
+}
+
 const _: () = {
+    assert!(MAX_MANAGERS == 64);
     assert!(std::mem::size_of::<GlobalManagerSlot>() == 40);
     assert!(std::mem::size_of::<GlobalRegistry>() == 2848);
+    assert!(std::mem::offset_of!(GlobalRegistry, lock_timestamp) == 8);
+    assert!(std::mem::offset_of!(GlobalRegistry, queue) == 24);
+    assert!(std::mem::offset_of!(GlobalRegistry, signal_counter) == 2840);
     assert!(std::mem::size_of::<LocalContainerShmem>() == 6768);
     assert!(std::mem::size_of::<NormalTokens>() == 8);
     assert!(std::mem::offset_of!(LocalContainerShmem, policy_id) == 28);

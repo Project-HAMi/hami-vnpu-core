@@ -29,6 +29,8 @@ If a manager stops sending heartbeats for more than one second after handing off
 
 In this mode, the highest weight receives a base budget of `100 / group count`. Other groups receive proportional budgets. The manager then adjusts for kernel timings and `NPU_TOKEN_SCALE`. With the same workload, `1/3/6` and `10/30/60` therefore target the same batch sizes. When weights differ, each group uses an exclusive batch every 16 turns to calibrate timing after warmup, reducing the effect of contention on future budgets.
 
+If a batch closes before all native submissions return, the group flags the outstanding calls. While any group has this flag, a scheduled calibration runs as a regular concurrent batch and its timing is discarded. Calibration can resume after a batch closes with no outstanding calls in that group. A native call can return while the device is still executing the submitted work.
+
 A single time-sliced group or a rotation that includes `fixed`, `overdraft`, or an older manager without concurrent scheduling keeps the turn until measurement finishes.
 
 Time-based policies gate intercepted submissions; they do not interrupt an already running kernel. Long kernels and heterogeneous submission paths can therefore affect sharing accuracy and the time another group waits.

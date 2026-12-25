@@ -88,6 +88,7 @@ struct LocalBatch {
     id: u64,
     overdraft_round: Option<u32>,
     mode: BatchMode,
+    skip_sample: bool,
 }
 
 pub struct ContainerManager {
@@ -178,6 +179,10 @@ impl ContainerManager {
 
         // Write our priority to the global slot so other pods can calculate compute share
         if let Some(idx) = idx {
+            global.set_pending_launches(
+                idx,
+                sched_policy == SchedPolicy::Dynamic && local.has_pending_launches(),
+            );
             global.slots[idx]
                 .compute_limit
                 .store(compute_limit as u64, Ordering::Release);
@@ -609,8 +614,7 @@ impl ContainerManager {
         let mut unequal = false;
         for slot in &self.global.slots {
             if slot.is_active.load(Ordering::Acquire) != 0 {
-                let generation = slot.dynamic_generation.load(Ordering::Relaxed);
-                if generation == 0 || generation != slot.generation.load(Ordering::Relaxed) {
+                if !slot.is_dynamic() {
                     return None;
                 }
                 let weight = slot.compute_limit.load(Ordering::Relaxed);
@@ -634,22 +638,26 @@ impl ContainerManager {
     /// Unequal groups periodically measure an isolated batch to avoid charging peers' contention.
     fn start_local_batch(&self, batch_id: u64, tokens: u64) -> Result<LocalBatch, ()> {
         let my_idx = self.my_global_idx.ok_or(())?;
-        let (_guard, mode) = loop {
+        let (_guard, mode, skip_sample) = loop {
             let guard = self.transaction().ok_or(())?;
             if !self.has_turn() {
                 return Err(());
             }
-            match self.dynamic_group() {
-                Some((_, false)) => break (guard, BatchMode::EqualOverlap),
-                Some((_, true)) if !batch_id.is_multiple_of(CALIBRATION_INTERVAL) => {
-                    break (guard, BatchMode::WeightedOverlap);
+            let pending = self.global.has_pending_launches();
+            let mode = match self.dynamic_group() {
+                Some((_, false)) => BatchMode::EqualOverlap,
+                Some((_, true)) if pending || !batch_id.is_multiple_of(CALIBRATION_INTERVAL) => {
+                    BatchMode::WeightedOverlap
                 }
-                _ if !self.overlapping_peer_locked(my_idx) => break (guard, BatchMode::Exclusive),
-                _ => (),
-            }
-            self.heartbeat_locked();
-            drop(guard);
-            thread::sleep(Duration::from_micros(200));
+                _ if !self.overlapping_peer_locked(my_idx) => BatchMode::Exclusive,
+                _ => {
+                    self.heartbeat_locked();
+                    drop(guard);
+                    thread::sleep(Duration::from_micros(200));
+                    continue;
+                }
+            };
+            break (guard, mode, pending);
         };
         self.local.state.store(STATE_IDLE, Ordering::Release);
         self.local.tokens_remaining.close();
@@ -676,6 +684,7 @@ impl ContainerManager {
             id: batch_id,
             overdraft_round: round,
             mode,
+            skip_sample,
         })
     }
 
@@ -769,7 +778,8 @@ impl ContainerManager {
         // Read the completed reports before publishing IDLE, which permits
         // retired contexts to release/reuse their report slots and entry stamps.
         // Only pre-entry delay is idle time; the bounded device drain is valid.
-        let measured = if timely_observations
+        let measured = if !running.skip_sample
+            && timely_observations
             && complete
             && all_reported
             && self.measurements_started_promptly(batch, measurement_start_us)
@@ -792,10 +802,14 @@ impl ContainerManager {
 
     fn finish_local_batch_locked(&self, running: &LocalBatch) {
         self.local.state.store(STATE_IDLE, Ordering::Release);
-        if running.mode != BatchMode::Exclusive
-            && let Some(idx) = self.my_global_idx
-        {
-            self.global.queue[idx].store(0, Ordering::Relaxed);
+        if let Some(idx) = self.my_global_idx {
+            if self.sched_policy == SchedPolicy::Dynamic {
+                self.global
+                    .set_pending_launches(idx, self.local.has_pending_launches());
+            }
+            if running.mode != BatchMode::Exclusive {
+                self.global.queue[idx].store(0, Ordering::Relaxed);
+            }
         }
         if self.sched_policy == SchedPolicy::Overdraft
             && let Some(round) = running.overdraft_round
