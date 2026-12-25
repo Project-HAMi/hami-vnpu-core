@@ -656,6 +656,25 @@ fn isolated_sample_waits_for_earlier_grants_to_close() {
 }
 
 #[test]
+fn partial_overlap_closes_without_requesting_a_discarded_measurement() {
+    let global = Box::leak(Box::new(unsafe { std::mem::zeroed::<GlobalRegistry>() }));
+    let a = peer(global, SchedPolicy::Dynamic, 33);
+    let b = peer(global, SchedPolicy::Dynamic, 33);
+    let plan = a.calculate_fair_share();
+    let batch = a.start_next_batch(plan.tokens).unwrap();
+    let pool = &a.local.tokens_remaining;
+    assert!(pool.try_acquire(pool.snapshot(), batch.id));
+    a.local.active_workers.store(1, Ordering::Release);
+    let start = Instant::now();
+    assert_eq!(a.measure_local_batch(&plan, &batch), (0, 0));
+    assert!(start.elapsed() < Duration::from_millis(LOCAL_REPORT_GRACE_MS / 2));
+    assert_eq!(a.local.state.load(Ordering::Acquire), STATE_IDLE);
+    assert_eq!(pool.remaining(), 0);
+    assert!(b.has_turn());
+    assert!(!b.overlapping_peer(b.my_global_idx.unwrap()));
+}
+
+#[test]
 fn dynamic_batch_finishes_and_updates_timing_after_handoff() {
     let global = Box::leak(Box::new(unsafe { std::mem::zeroed::<GlobalRegistry>() }));
     let mut a = peer(global, SchedPolicy::Dynamic, 10);

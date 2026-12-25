@@ -802,6 +802,31 @@ fn event_query_error_keeps_the_batch_unreported() {
 }
 
 #[test]
+fn partial_dynamic_batch_retires_its_start_without_recording_a_tail() {
+    let c = client(2, false);
+    submit(&c, 6);
+    crate::externed_api::hold_stream(6);
+    clear_calls();
+    let shared = c.inner.shmem;
+    assert_eq!(shared.tokens_remaining.close(), 1);
+    shared.state.store(STATE_IDLE, Ordering::Release);
+    futex::wake_all(&shared.state);
+    wait_until(|| calls().iter().any(|call| matches!(call, Call::Query(11))));
+    assert!(!calls().iter().any(|call| matches!(call, Call::Record(_, _))));
+    assert_eq!(shared.reported_count.load(Ordering::Acquire), 0);
+    crate::externed_api::complete_stream(6);
+    let context = timing(&c);
+    wait_until(|| matches!(context.lock.read().unwrap().measurement, Measurement::Available));
+    start_batch(&c, 43, 1);
+    submit(&c, 6);
+    close_batch(&c);
+    wait_until(|| shared.reported_count.load(Ordering::Acquire) == 1);
+    assert_eq!(shared.reports[0].batch_id.load(Ordering::Acquire), 43);
+    assert_eq!(shared.reports[0].duration_us.load(Ordering::Acquire), 2500);
+    assert_no_device_wait();
+}
+
+#[test]
 fn missing_event_query_reserves_events_until_completion_can_be_known() {
     let c = client(1, false);
     submit(&c, 6);

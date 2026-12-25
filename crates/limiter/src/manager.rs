@@ -701,6 +701,10 @@ impl ContainerManager {
                 return (0, 0);
             }
             let remaining = self.local.tokens_remaining.close();
+            if running.mode != BatchMode::Exclusive && !complete {
+                self.finish_local_batch_locked(running);
+                return (0, 0);
+            }
             // Capture before publishing MEASURING: a worker may enter as soon as
             // it observes that state, before this manager resumes polling.
             let measurement_start_us = monotonic_time_us();
@@ -757,6 +761,14 @@ impl ContainerManager {
             // Missing or untimed completions cannot train a partial average.
             (0, 0)
         };
+        self.finish_local_batch_locked(running);
+        if measured.0 > MAX_RUN_US + LOCAL_REPORT_GRACE_MS * 1000 {
+            return (0, 0);
+        }
+        measured
+    }
+
+    fn finish_local_batch_locked(&self, running: &LocalBatch) {
         self.local.state.store(STATE_IDLE, Ordering::Release);
         if running.mode != BatchMode::Exclusive
             && let Some(idx) = self.my_global_idx
@@ -769,10 +781,6 @@ impl ContainerManager {
             self.local.overdraft_pool.open_idle(round);
         }
         futex::wake_all(&self.local.state);
-        if measured.0 > MAX_RUN_US + LOCAL_REPORT_GRACE_MS * 1000 {
-            return (0, 0);
-        }
-        measured
     }
 
     fn measurements_started_promptly(&self, batch: u64, phase_start_us: u64) -> bool {
