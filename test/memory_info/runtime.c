@@ -62,12 +62,24 @@ static unsigned releases;
 static uint32_t page_size;
 static uintptr_t next_address;
 static int next_alloc_error, next_free_error, physical_alias;
+static int runtime_alias;
+static uint32_t memory_type = 2;
 static void **scratch_output;
 
 unsigned fake_allocations(void) { return allocations; }
 void fake_address(uintptr_t addr) { next_address = addr; }
 unsigned fake_releases(void) { return releases; }
 void fake_page_size(uint32_t size) { page_size = size; }
+void fake_runtime_alias(int enabled) { runtime_alias = enabled; }
+
+int rtPointerGetAttributes(uint32_t *attrs, const void *ptr) {
+    if (!ptr || !page_size) return 207000;
+    attrs[0] = memory_type;
+    attrs[1] = 1;
+    attrs[2] = logical_device();
+    attrs[3] = page_size;
+    return 0;
+}
 
 int rtGetSocSpec(const char *section, const char *key, char *value, uint32_t len) {
     const char *mode = getenv("FAKE_TEST_ALLOCATIONS");
@@ -134,10 +146,24 @@ static int validate_malloc_config(uint64_t config) {
 
 uint64_t rtMemAlloc(uint64_t output, uint64_t size, uint32_t policy,
                     uint32_t flags, uint64_t config) {
-    (void)size; (void)policy; (void)flags;
+    (void)size; (void)policy;
+    memory_type = flags == 1 ? 4 : 2;
     int result = validate_malloc_config(config);
     if (result) return (uint64_t)result;
     return (uint64_t)allocate((void **)(uintptr_t)output);
+}
+
+uint64_t rtsMalloc(uint64_t output, uint64_t size, uint32_t policy,
+                   uint32_t flags, uint64_t config) {
+    if (runtime_alias) return rtMemAlloc(output, size, policy, flags, config);
+    memory_type = flags == 1 ? 4 : 2;
+    return (uint64_t)allocate((void **)(uintptr_t)output);
+}
+
+uint64_t rtDvppMalloc(void **output, uint64_t size, uint16_t module) {
+    (void)size; (void)module;
+    memory_type = 4;
+    return (uint64_t)allocate(output);
 }
 
 int aclrtMallocCached(void **output, size_t size, int policy) {
@@ -169,6 +195,30 @@ int aclrtFree(void *address) {
 uint64_t rtFree(uint64_t address) {
     (void)address;
     return (uint64_t)release();
+}
+
+uint64_t rtFreeWithDevSync(uint64_t address) {
+    return runtime_alias ? rtFree(address) : (uint64_t)release();
+}
+
+uint64_t rtsFree(uint64_t address) { return rtFree(address); }
+uint64_t rtDvppFree(uint64_t address) { return rtFree(address); }
+
+uint64_t rtsMemMallocPhysical(void **handle, size_t size, uint32_t policy, void *cfg) {
+    (void)size; (void)policy; (void)cfg;
+    return (uint64_t)allocate(handle);
+}
+
+uint64_t rtFreePhysical(void *handle) {
+    (void)handle;
+    return (uint64_t)release();
+}
+
+uint64_t rtsMemFreePhysical(void **handle) {
+    if (!handle) return 107000;
+    uint64_t rc = runtime_alias ? rtFreePhysical(*handle) : (uint64_t)release();
+    if (!rc) *handle = NULL;
+    return rc;
 }
 
 int aclrtFreeWithDevSync(void *address) {

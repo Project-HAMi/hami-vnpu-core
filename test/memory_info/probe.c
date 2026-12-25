@@ -14,6 +14,16 @@
 
 #define MIB (UINT64_C(1024) * 1024)
 extern uint64_t rtMemGetInfoEx(uint64_t, size_t *, size_t *);
+extern int rtMemAlloc(void **, size_t, unsigned, unsigned, void *);
+extern int rtsMalloc(void **, size_t, unsigned, unsigned, void *);
+extern int rtDvppMalloc(void **, size_t, uint16_t);
+extern int rtDvppFree(void *);
+extern int rtFree(void *);
+extern int rtsFree(void *);
+extern int rtFreeWithDevSync(void *);
+extern int rtsMemMallocPhysical(void **, size_t, unsigned, void *);
+extern int rtsMemFreePhysical(void **);
+extern void fake_runtime_alias(int);
 extern int aclrtGetMemInfo(int, size_t *, size_t *);
 extern int aclrtMalloc(void **, size_t, int);
 extern int aclrtMallocAlign32(void **, size_t, int);
@@ -87,10 +97,80 @@ static void assert_supervisor_published(const char *base) {
     assert(!munmap(shm, 6768));
 }
 
-static void expect_free(size_t mib) {
+static void expect_bytes(size_t bytes) {
     size_t free = 0, total = 0;
     assert(aclrtGetMemInfo(1, &free, &total) == 0);
-    assert(free == mib * MIB && total == 4096 * MIB);
+    assert(free == bytes && total == 4096 * MIB);
+}
+
+static void expect_free(size_t mib) {
+    expect_bytes(mib * MIB);
+}
+
+static void test_runtime(const char *mode) {
+    void *p = NULL, *q = NULL;
+    fake_page_size(2 * MIB);
+    if (!strcmp(mode, "runtime-rts")) {
+        for (int alias = 0; alias < 2; ++alias) {
+            fake_runtime_alias(alias);
+            assert(rtsMalloc(&p, 64 * MIB, 0, 0, NULL) == 0);
+            expect_free(3904);
+            assert(rtsFree(p) == 0);
+            expect_free(3968);
+        }
+    } else if (!strcmp(mode, "runtime-pages")) {
+        assert(rtMemAlloc(&p, 3 * MIB, 0, 0, NULL) == 0);
+        expect_free(3964);
+        assert(rtFree(p) == 0);
+        fake_page_size(0);
+        assert(rtMemAlloc(&p, 3 * MIB, 0, 0, NULL) == 0);
+        expect_free(3965);
+        assert(rtFree(p) == 0);
+    } else if (!strcmp(mode, "runtime-shared")) {
+        assert(aclrtMallocAlign32(&p, 4094 * MIB, 0) == 0);
+        fake_page_size(4096);
+        fake_address(8192 * MIB);
+        assert(rtMemAlloc(&q, 4096, 2, 0, NULL) == 0);
+        void *tail = NULL;
+        fake_address(8194 * MIB);
+        assert(rtsMalloc(&tail, 4096, 2, 0, NULL) == 207001 && !tail);
+        assert(fake_releases() == 1);
+        fake_address(8192 * MIB + 4096);
+        assert(rtsMalloc(&tail, 4096, 2, 0, NULL) == 0);
+        assert(rtFree(q) == 0);
+        assert(aclrtFree(p) == 0);
+        expect_free(3966);
+        assert(rtsFree(tail) == 0);
+    } else if (!strcmp(mode, "runtime-dvpp")) {
+        assert(rtDvppMalloc(&p, 4128, 0) == 0);
+        assert(rtMemAlloc(&q, 4128, 0, 1, NULL) == 0);
+        expect_bytes(3968 * MIB - 16384);
+        assert(rtDvppFree(p) == 0);
+        assert(rtFree(q) == 0);
+    } else if (!strcmp(mode, "runtime-sync-free")) {
+        for (int alias = 0; alias < 2; ++alias) {
+            fake_runtime_alias(alias);
+            assert(rtMemAlloc(&p, 64 * MIB, 0, 0, NULL) == 0);
+            fake_fail_free(123);
+            assert(rtFreeWithDevSync(p) == 123);
+            expect_free(3904);
+            assert(rtFreeWithDevSync(p) == 0);
+            expect_free(3968);
+        }
+    } else {
+        assert(!strcmp(mode, "runtime-physical-free"));
+        assert(rtsMemFreePhysical(NULL) == 107000);
+        for (int alias = 0; alias < 2; ++alias) {
+            fake_runtime_alias(alias);
+            assert(rtsMemMallocPhysical(&p, 128 * MIB, 0x1001, NULL) == 0);
+            fake_fail_free(123);
+            assert(rtsMemFreePhysical(&p) == 123 && p);
+            expect_free(3840);
+            assert(rtsMemFreePhysical(&p) == 0 && !p);
+            expect_free(3968);
+        }
+    }
+    expect_free(3968);
 }
 
 static void test_acl_pages(void) {
@@ -366,7 +446,9 @@ int main(int argc, char **argv) {
         return 0;
     }
     if (allocations) {
-        if (!strcmp(allocations, "pages")) {
+        if (!strncmp(allocations, "runtime-", 8)) {
+            test_runtime(allocations);
+        } else if (!strcmp(allocations, "pages")) {
             test_acl_pages();
         } else if (!strcmp(allocations, "shared-pages")) {
             test_shared_pages();

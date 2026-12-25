@@ -150,15 +150,7 @@ fn charge(
         return AclCharge::Bytes(size);
     }
     let padding = if padded { padding_size() } else { 0 };
-    let aligned = size
-        .checked_add(padding)
-        .and_then(|n| n.checked_next_multiple_of(page))
-        .unwrap_or(u64::MAX);
-    if page == 4096 {
-        AclCharge::DeviceChunks(aligned)
-    } else {
-        AclCharge::Bytes(aligned)
-    }
+    memory::device_charge(size.saturating_add(padding), page)
 }
 
 macro_rules! allocate {
@@ -242,14 +234,7 @@ acl_hook!(aclrtMallocPhysical(
     else {
         return native() as i32;
     };
-    memory::allocate_on_device(
-        handle as u64,
-        size as u64,
-        device,
-        AllocationKind::Physical,
-        false,
-        native,
-    ) as i32
+    memory::allocate_physical(handle as u64, size as u64, device, false, native) as i32
 });
 
 macro_rules! free_wrappers {
