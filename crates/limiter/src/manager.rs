@@ -391,6 +391,30 @@ impl ContainerManager {
         });
     }
 
+    fn pending_handoff(&self, index: usize) -> bool {
+        let pending = self.global.queue[index].load(Ordering::Relaxed);
+        let slot = &self.global.slots[index];
+        pending != 0
+            && pending == slot.generation.load(Ordering::Relaxed)
+            && pending == slot.dynamic_generation.load(Ordering::Relaxed)
+    }
+
+    /// An unfinished handoff keeps its own watchdog even when the turn changes hands.
+    fn retire_stale_handoff_locked(&self, index: usize, now: u64) -> bool {
+        let slot = &self.global.slots[index];
+        if heartbeat_is_fresh(
+            now,
+            slot.last_heartbeat.load(Ordering::Acquire),
+            GLOBAL_WATCHDOG_TIMEOUT_US,
+        ) || !self.pending_handoff(index)
+        {
+            return false;
+        }
+        slot.is_active.store(0, Ordering::Release);
+        self.global.queue[index].store(0, Ordering::Relaxed);
+        true
+    }
+
     fn wait_for_global_turn(&self) -> bool {
         let Some(my_idx) = self.my_global_idx else {
             return false;
@@ -405,10 +429,12 @@ impl ContainerManager {
                     return true;
                 }
                 let owner = self.global.lock_owner.load(Ordering::Acquire) as usize;
+                let now = monotonic_time_us();
                 let active = owner < MAX_MANAGERS
-                    && self.global.slots[owner].is_active.load(Ordering::Acquire) == 1;
+                    && self.global.slots[owner].is_active.load(Ordering::Acquire) == 1
+                    && !self.retire_stale_handoff_locked(owner, now);
                 let stale = !heartbeat_is_fresh(
-                    monotonic_time_us(),
+                    now,
                     self.global.lock_timestamp.load(Ordering::Acquire),
                     GLOBAL_WATCHDOG_TIMEOUT_US,
                 );
@@ -459,7 +485,9 @@ impl ContainerManager {
         for offset in 1..=MAX_MANAGERS {
             let index = (my_idx + offset) % MAX_MANAGERS;
             let slot = &self.global.slots[index];
-            if slot.is_active.load(Ordering::Acquire) == 0 {
+            if slot.is_active.load(Ordering::Acquire) == 0
+                || self.retire_stale_handoff_locked(index, now)
+            {
                 continue;
             }
             if !heartbeat_is_fresh(
@@ -593,19 +621,13 @@ impl ContainerManager {
         (peers > 1).then_some((peers, unequal))
     }
 
-    fn overlapping_peer(&self, my_idx: usize) -> bool {
+    fn overlapping_peer_locked(&self, my_idx: usize) -> bool {
         let now = monotonic_time_us();
         self.global.slots.iter().enumerate().any(|(idx, slot)| {
-            let pending = self.global.queue[idx].load(Ordering::Relaxed);
             idx != my_idx
-                && pending != 0
                 && slot.is_active.load(Ordering::Relaxed) == 1
-                && pending == slot.generation.load(Ordering::Relaxed)
-                && heartbeat_is_fresh(
-                    now,
-                    slot.last_heartbeat.load(Ordering::Relaxed),
-                    STALE_MANAGER_US,
-                )
+                && self.pending_handoff(idx)
+                && !self.retire_stale_handoff_locked(idx, now)
         })
     }
 
@@ -622,7 +644,7 @@ impl ContainerManager {
                 Some((_, true)) if !batch_id.is_multiple_of(CALIBRATION_INTERVAL) => {
                     break (guard, BatchMode::WeightedOverlap);
                 }
-                _ if !self.overlapping_peer(my_idx) => break (guard, BatchMode::Exclusive),
+                _ if !self.overlapping_peer_locked(my_idx) => break (guard, BatchMode::Exclusive),
                 _ => (),
             }
             self.heartbeat_locked();

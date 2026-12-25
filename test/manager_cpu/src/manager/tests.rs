@@ -656,6 +656,88 @@ fn isolated_sample_waits_for_earlier_grants_to_close() {
 }
 
 #[test]
+fn orphaned_handoff_is_retired_before_calibration() {
+    let global = Box::leak(Box::new(unsafe { std::mem::zeroed::<GlobalRegistry>() }));
+    let [a, b, c] = [10, 30, 60].map(|weight| peer(global, SchedPolicy::Dynamic, weight));
+    a.start_next_batch(100).unwrap();
+    let idx = a.my_global_idx.unwrap();
+    assert!(b.has_turn());
+    assert_eq!(global.queue[idx].load(Ordering::Acquire), a.generation);
+    global.slots[idx].last_heartbeat.store(
+        monotonic_time_us() - GLOBAL_WATCHDOG_TIMEOUT_US - 1,
+        Ordering::Release,
+    );
+
+    let plan = b.calculate_fair_share();
+    let start = Instant::now();
+    let sample = b
+        .start_local_batch(CALIBRATION_INTERVAL, plan.tokens)
+        .unwrap();
+    assert!(start.elapsed() < Duration::from_micros(GLOBAL_WATCHDOG_TIMEOUT_US));
+    assert!(sample.mode == BatchMode::Exclusive);
+    assert_eq!(global.slots[idx].is_active.load(Ordering::Acquire), 0);
+    assert_eq!(global.queue[idx].load(Ordering::Acquire), 0);
+    assert!(!a.update_heartbeat());
+    b.local.tokens_remaining.close();
+    b.measure_local_batch(&plan, &sample);
+    assert!(b.pass_baton());
+    assert!(c.has_turn());
+}
+
+#[test]
+fn handoff_skips_an_orphan_but_preserves_a_reused_slot() {
+    let global = Box::leak(Box::new(unsafe { std::mem::zeroed::<GlobalRegistry>() }));
+    let [a, b, c] = [10, 30, 60].map(|weight| peer(global, SchedPolicy::Dynamic, weight));
+    a.start_next_batch(100).unwrap();
+    b.start_next_batch(100).unwrap();
+    let first = a.my_global_idx.unwrap();
+    let reused = b.my_global_idx.unwrap();
+    let successor = b.generation + 1;
+    global.slots[reused]
+        .generation
+        .store(successor, Ordering::Release);
+    global.slots[reused]
+        .dynamic_generation
+        .store(successor, Ordering::Release);
+    let stale = monotonic_time_us() - GLOBAL_WATCHDOG_TIMEOUT_US - 1;
+    for idx in [first, reused] {
+        global.slots[idx]
+            .last_heartbeat
+            .store(stale, Ordering::Release);
+    }
+
+    c.start_next_batch(100).unwrap();
+    assert_eq!(global.lock_owner.load(Ordering::Acquire), reused as u32);
+    assert_eq!(global.slots[first].is_active.load(Ordering::Acquire), 0);
+    assert_eq!(global.queue[first].load(Ordering::Acquire), 0);
+    assert_eq!(global.slots[reused].is_active.load(Ordering::Acquire), 1);
+}
+
+#[test]
+fn returning_the_turn_does_not_restart_the_orphan_watchdog() {
+    let global = Box::leak(Box::new(unsafe { std::mem::zeroed::<GlobalRegistry>() }));
+    let a = peer(global, SchedPolicy::Dynamic, 10);
+    let b = peer(global, SchedPolicy::Dynamic, 30);
+    a.start_next_batch(100).unwrap();
+    let plan = b.calculate_fair_share();
+    let batch = b.start_next_batch(plan.tokens).unwrap();
+    b.local.tokens_remaining.close();
+    b.measure_local_batch(&plan, &batch);
+    assert!(a.has_turn());
+    let idx = a.my_global_idx.unwrap();
+    global.slots[idx].last_heartbeat.store(
+        monotonic_time_us() - GLOBAL_WATCHDOG_TIMEOUT_US - 1,
+        Ordering::Release,
+    );
+
+    let start = Instant::now();
+    assert!(b.wait_for_global_turn());
+    assert!(start.elapsed() < Duration::from_micros(GLOBAL_WATCHDOG_TIMEOUT_US / 2));
+    assert_eq!(global.queue[idx].load(Ordering::Acquire), 0);
+    assert!(!a.update_heartbeat());
+}
+
+#[test]
 fn partial_overlap_closes_without_requesting_a_discarded_measurement() {
     let global = Box::leak(Box::new(unsafe { std::mem::zeroed::<GlobalRegistry>() }));
     let a = peer(global, SchedPolicy::Dynamic, 33);
@@ -671,7 +753,8 @@ fn partial_overlap_closes_without_requesting_a_discarded_measurement() {
     assert_eq!(a.local.state.load(Ordering::Acquire), STATE_IDLE);
     assert_eq!(pool.remaining(), 0);
     assert!(b.has_turn());
-    assert!(!b.overlapping_peer(b.my_global_idx.unwrap()));
+    let _guard = b.transaction().unwrap();
+    assert!(!b.overlapping_peer_locked(b.my_global_idx.unwrap()));
 }
 
 #[test]

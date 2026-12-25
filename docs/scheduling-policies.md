@@ -25,6 +25,8 @@ For three continuously active groups configured as `10`, `30`, and `60`, those v
 
 When a card has multiple time-sliced groups and all support concurrent Dynamic scheduling, each manager passes the turn as soon as it issues its tickets. Groups can submit concurrently. Each group must finish its own batch and wait for its next turn before receiving more tickets. Other groups can run while an idle group waits for work.
 
+If a manager stops sending heartbeats for more than one second after handing off an unfinished batch, peers retire that manager's registration when checking the batch or passing the turn.
+
 In this mode, the highest weight receives a base budget of `100 / group count`. Other groups receive proportional budgets. The manager then adjusts for kernel timings and `NPU_TOKEN_SCALE`. With the same workload, `1/3/6` and `10/30/60` therefore target the same batch sizes. When weights differ, each group uses an exclusive batch every 16 turns to calibrate timing after warmup, reducing the effect of contention on future budgets.
 
 A single time-sliced group or a rotation that includes `fixed`, `overdraft`, or an older manager without concurrent scheduling keeps the turn until measurement finishes.
