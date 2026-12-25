@@ -592,8 +592,126 @@ mod memory_hooks {
         assert_balance(&c, 0);
     }
 
-    fn release_acl(pointer: *mut std::ffi::c_void) -> i32 {
-        crate::actual_hook::rtFree(pointer as u64) as i32
+    const ACL: crate::memory::AclAllocator = crate::memory::AclAllocator {
+        free: |p| crate::actual_hook::rtFree(p as u64) as i32,
+        charge: |_, n, _| AclCharge::Bytes(n),
+        padded: false,
+    };
+
+    const CHUNKS: crate::memory::AclAllocator = crate::memory::AclAllocator {
+        charge: |_, n, _| AclCharge::DeviceChunks(n),
+        ..ACL
+    };
+
+    #[test]
+    fn acl_shared_delegate_does_not_reserve_again_after_an_unrelated_free() {
+        let page = DEVICE_MAP_SIZE;
+        let c = install(2 * page);
+        assert_eq!(c.check_memory_quota(4096), 0);
+        c.post_alloc_hbm(page, 4096, 0);
+        assert!(c.adjust_acl_hbm(page, AclCharge::DeviceChunks(4096)));
+        assert_eq!(c.check_memory_quota(page), 0);
+        c.post_alloc_hbm(3 * page, page, 0);
+        crate::NEXT_MEMORY.store(page + 4096, Ordering::Release);
+        let mut outer = std::ptr::null_mut();
+        let output = &raw mut outer;
+        let result = crate::memory::allocate_acl(output, 4096, CHUNKS, || {
+            c.post_free_hbm(3 * page, 0);
+            let mut tmp = 0;
+            assert_eq!(mem_alloc(&mut tmp, 4096, 0), 0);
+            assert_eq!(SEEN_RESERVATION.load(Ordering::Acquire), page);
+            unsafe { *output = tmp as *mut std::ffi::c_void };
+            0
+        });
+        assert_eq!(result, 0);
+        c.post_free_hbm(page, 0);
+        assert_balance(&c, page);
+        assert_eq!(crate::actual_hook::rtFree(outer as u64), 0);
+        assert_balance(&c, 0);
+    }
+
+    #[test]
+    fn acl_partial_reservation_survives_retry_and_inner_handle_outlives_acl() {
+        let page = DEVICE_MAP_SIZE;
+        let c = install(2 * page);
+        let half = page / 2;
+        let size = page + half;
+        assert_eq!(c.check_memory_quota(half), 0);
+        c.post_alloc_hbm(page, half, 0);
+        assert!(c.adjust_acl_hbm(page, AclCharge::DeviceChunks(half)));
+        crate::NEXT_MEMORY.store(page + half, Ordering::Release);
+        let mut outer = std::ptr::null_mut();
+        let mut nested = 0;
+        let result = crate::memory::allocate_acl(&mut outer, size as usize, CHUNKS, || {
+            assert_balance(&c, 2 * page);
+            RESULT.store(29, Ordering::Release);
+            assert_eq!(mem_alloc(&mut nested, size, 0), 29);
+            assert_balance(&c, 2 * page);
+            RESULT.store(0, Ordering::Release);
+            assert_eq!(mem_alloc(&mut nested, size, 0), 0);
+            37
+        });
+        assert_eq!(result, 37);
+        assert!(outer.is_null());
+        c.post_free_hbm(page, 0);
+        assert_balance(&c, 2 * page);
+        assert_eq!(crate::actual_hook::rtFree(nested), 0);
+        assert_balance(&c, 0);
+    }
+
+    #[test]
+    fn acl_cannot_combine_free_space_from_three_mappings_without_new_quota() {
+        let page = DEVICE_MAP_SIZE;
+        let c = install(3 * page);
+        for ptr in [page, 2 * page, 3 * page] {
+            assert_eq!(c.check_memory_quota(4096), 0);
+            c.post_alloc_hbm(ptr, 4096, 0);
+            assert!(c.adjust_acl_hbm(ptr, AclCharge::DeviceChunks(4096)));
+        }
+        assert_eq!(c.reserve_shared_hbm(2 * page), None);
+        assert_balance(&c, 3 * page);
+    }
+
+    #[test]
+    fn concurrent_chunks_keep_one_mapping_charged_across_address_reuse() {
+        let page = 2 * 1024 * 1024;
+        let c = install(2 * page);
+        let barrier = std::sync::Barrier::new(2);
+        thread::scope(|scope| {
+            for ptr in [page, page + 4096] {
+                let c = &c;
+                let barrier = &barrier;
+                scope.spawn(move || {
+                    assert_eq!(c.check_memory_quota(4096), 0);
+                    barrier.wait();
+                    c.post_alloc_hbm(ptr, 4096, 0);
+                    assert!(c.adjust_acl_hbm(ptr, AclCharge::DeviceChunks(4096)));
+                });
+            }
+        });
+        assert_balance(&c, page);
+        let old = c.claim_hbm_free(page, AllocationKind::Virtual).unwrap();
+        assert_eq!(c.check_memory_quota(4096), 0);
+        c.post_alloc_hbm(page, 4096, 0);
+        assert!(c.adjust_acl_hbm(page, AclCharge::DeviceChunks(4096)));
+        old.finish(0);
+        c.post_free_hbm(page + 4096, 0);
+        assert_balance(&c, page);
+        c.post_free_hbm(page, 0);
+        assert_balance(&c, 0);
+    }
+
+    #[test]
+    fn acl_page_charge_respects_another_pending_reservation() {
+        let c = install(64);
+        assert_eq!(c.check_memory_quota(32), 0);
+        assert_eq!(c.check_memory_quota(32), 0);
+        c.post_alloc_hbm(0x4321, 32, 0);
+        assert!(!c.adjust_acl_hbm(0x4321, AclCharge::Bytes(48)));
+        c.post_free_hbm(0x4321, 0);
+        assert_balance(&c, 32);
+        c.post_alloc_hbm(0, 32, 207001);
+        assert_balance(&c, 0);
     }
 
     #[test]
@@ -604,7 +722,7 @@ mod memory_hooks {
             let mut outer = std::ptr::null_mut();
             let output = &raw mut outer;
             let frees = FREE_CALLS.load(Ordering::Acquire);
-            let result = crate::memory::allocate_acl(output, size, release_acl, || {
+            let result = crate::memory::allocate_acl(output, size, ACL, || {
                 assert_eq!(mem_alloc(&mut nested, size as u64, 0), 0);
                 assert_balance(&c, size as u64);
                 unsafe { *output = 0x4321 as *mut std::ffi::c_void };
@@ -630,7 +748,7 @@ mod memory_hooks {
         let c = install(64);
         let mut outer = std::ptr::null_mut();
         let mut nested = 0;
-        let result = crate::memory::allocate_acl(&mut outer, 48, release_acl, || {
+        let result = crate::memory::allocate_acl(&mut outer, 48, ACL, || {
             RESULT.store(29, Ordering::Release);
             assert_eq!(mem_alloc(&mut nested, 48, 0), 29);
             assert_balance(&c, 48);

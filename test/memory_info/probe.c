@@ -16,6 +16,7 @@
 extern uint64_t rtMemGetInfoEx(uint64_t, size_t *, size_t *);
 extern int aclrtGetMemInfo(int, size_t *, size_t *);
 extern int aclrtMalloc(void **, size_t, int);
+extern int aclrtMallocAlign32(void **, size_t, int);
 extern int aclrtMallocCached(void **, size_t, int);
 extern int aclrtMallocWithCfg(void **, size_t, int, void *);
 extern int aclrtMallocForTaskScheduler(void **, size_t, int, void *);
@@ -25,6 +26,9 @@ extern int aclrtFreeWithDevSync(void *);
 extern int aclrtFreePhysical(void *);
 extern int aclrtMemRetainAllocationHandle(void *, void **);
 extern unsigned fake_allocations(void);
+extern unsigned fake_releases(void);
+extern void fake_address(uintptr_t);
+extern void fake_page_size(uint32_t);
 extern void fake_fail_alloc(int);
 extern void fake_fail_free(int);
 extern void fake_physical_alias(int);
@@ -87,6 +91,112 @@ static void expect_free(size_t mib) {
     size_t free = 0, total = 0;
     assert(aclrtGetMemInfo(1, &free, &total) == 0);
     assert(free == mib * MIB && total == 4096 * MIB);
+}
+
+static void test_acl_pages(void) {
+    void *ptr = NULL;
+    fake_page_size(2 * MIB);
+    void *blocks[512];
+    for (unsigned i = 0; i < 512; ++i) assert(aclrtMalloc(&blocks[i], MIB, 0) == 0);
+    expect_free(2944);
+    for (unsigned i = 0; i < 512; ++i) assert(aclrtFree(blocks[i]) == 0);
+    expect_free(3968);
+    assert(aclrtMalloc(&ptr, 512 * MIB, 0) == 0);
+    expect_free(3454);
+    fake_fail_free(123);
+    assert(aclrtFree(ptr) == 123);
+    expect_free(3454);
+    assert(aclrtFree(ptr) == 0);
+    assert(aclrtMallocAlign32(&ptr, 512 * MIB, 0) == 0);
+    expect_free(3456);
+    assert(aclrtFree(ptr) == 0);
+    assert(aclrtMallocAlign32(&ptr, 2 * MIB + 1024, 0) == 0);
+    expect_free(3964);
+    assert(aclrtFree(ptr) == 0);
+    assert(aclrtMallocWithCfg(&ptr, 2 * MIB, 0, NULL) == 0);
+    expect_free(3966);
+    assert(aclrtFree(ptr) == 0);
+    assert(aclrtMalloc(&ptr, 1024 * MIB, 6) == 0);
+    expect_free(2944);
+    assert(aclrtFree(ptr) == 0);
+    unsigned before = fake_releases();
+    assert(aclrtMalloc(&ptr, 4096 * MIB, 0) == 207001 && !ptr);
+    assert(fake_releases() == before + 1);
+    expect_free(3968);
+}
+
+static void test_shared_pages(void) {
+    void *first, *tail, *other, *denied = NULL;
+    fake_page_size(2 * MIB);
+    assert(aclrtMallocAlign32(&other, 4094 * MIB, 0) == 0);
+    fake_page_size(4096);
+    fake_address(8192 * MIB);
+    assert(aclrtMalloc(&first, MIB, 2) == 0);
+    fake_address(8194 * MIB);
+    assert(aclrtMallocAlign32(&denied, MIB - 4096, 2) == 207001 && !denied);
+    assert(fake_releases() == 1);
+    fake_address(8193 * MIB + 4096);
+    assert(aclrtMallocAlign32(&tail, MIB - 4096, 2) == 0);
+    assert(aclrtFree(other) == 0);
+    expect_free(3966);
+    assert(aclrtFree(first) == 0);
+    expect_free(3966);
+    fake_fail_free(123);
+    assert(aclrtFree(tail) == 123);
+    expect_free(3966);
+    assert(aclrtFree(tail) == 0);
+    expect_free(3968);
+
+    fake_address(17 * MIB);
+    assert(aclrtMallocAlign32(&first, 2 * MIB, 2) == 0);
+    expect_free(3964);
+    assert(aclrtFree(first) == 0);
+    expect_free(3968);
+}
+
+static void test_shared_delegation(void) {
+    void *other, *first;
+    fake_page_size(2 * MIB);
+    assert(aclrtMallocAlign32(&other, 4094 * MIB, 0) == 0);
+    fake_page_size(4096);
+    fake_address(8192 * MIB);
+    assert(aclrtMallocAlign32(&first, MIB, 2) == 0);
+    void *tail = first;
+    fake_address(8194 * MIB);
+    assert(aclrtMallocCached(&tail, 4096, 2) == 207001 && !tail);
+    assert(fake_releases() == 1);
+    fake_address(8193 * MIB);
+    assert(aclrtMallocCached(&tail, 4096, 2) == 0 && tail);
+    assert(aclrtFree(other) == 0);
+    assert(aclrtFree(first) == 0);
+    expect_free(3966);
+    assert(aclrtFree(tail) == 0);
+    expect_free(3968);
+}
+
+static void test_shared_span(int gap) {
+    void *other, *first, *last = NULL, *middle = NULL;
+    fake_page_size(2 * MIB);
+    assert(aclrtMallocAlign32(&other, 4092 * MIB, 0) == 0);
+    fake_page_size(4096);
+    fake_address(8192 * MIB);
+    assert(aclrtMallocAlign32(&first, MIB, 2) == 0);
+    if (gap) {
+        fake_address(8195 * MIB);
+        assert(aclrtMallocAlign32(&last, MIB, 2) == 0);
+    }
+    size_t size = (gap ? 2 : 3) * MIB;
+    fake_address(8196 * MIB);
+    assert(aclrtMallocAlign32(&middle, size, 2) == 207001 && !middle);
+    assert(fake_releases() == 1);
+    fake_address(8193 * MIB);
+    assert(aclrtMallocAlign32(&middle, size, 2) == 0 && middle);
+    assert(aclrtFree(other) == 0);
+    assert(aclrtFree(first) == 0);
+    if (last) assert(aclrtFree(last) == 0);
+    expect_free(3964);
+    assert(aclrtFree(middle) == 0);
+    expect_free(3968);
 }
 
 static void test_acl_delegation(int (*allocate)(void **, size_t, int), int (*release)(void *)) {
@@ -158,6 +268,18 @@ static void test_acl_handle(const char *order) {
     int (*cached)(void **, size_t, int) = dlsym(acl, "aclrtMallocCached");
     assert(cached);
     test_acl_delegation(cached, release);
+    void (*set_page)(uint32_t) = dlsym(acl, "fake_page_size");
+    unsigned (*released)(void) = dlsym(acl, "fake_releases");
+    assert(set_page && released);
+    set_page(2 * MIB);
+    unsigned before = released();
+    assert(cached(&ptr, 4096 * MIB, 0) == 207001 && !ptr);
+    assert(released() == before + 1 && fake_releases() == 0);
+    expect_free(3968);
+    assert(cached(&ptr, 128 * MIB, 0) == 0);
+    expect_free(3838);
+    assert(release(ptr) == 0);
+    expect_free(3968);
     assert(dlclose(acl) == 0);
 }
 
@@ -231,7 +353,7 @@ static void test_allocations(void) {
 int main(int argc, char **argv) {
     assert(argc == 7);
     const char *local = getenv("NPU_LOCAL_SHM_PATH");
-    int allocations = getenv("FAKE_TEST_ALLOCATIONS") != NULL;
+    const char *allocations = getenv("FAKE_TEST_ALLOCATIONS");
     if (local) {
         uint64_t quota = strtoull(getenv("NPU_MEMORY_LIMIT_MB"), NULL, 10) * MIB;
         const char *used_env = getenv("FAKE_USED_MB");
@@ -244,7 +366,24 @@ int main(int argc, char **argv) {
         return 0;
     }
     if (allocations) {
-        test_allocations();
+        if (!strcmp(allocations, "pages")) {
+            test_acl_pages();
+        } else if (!strcmp(allocations, "shared-pages")) {
+            test_shared_pages();
+        } else if (!strcmp(allocations, "shared-delegation")) {
+            test_shared_delegation();
+        } else if (!strcmp(allocations, "shared-span") || !strcmp(allocations, "shared-gap")) {
+            test_shared_span(!strcmp(allocations, "shared-gap"));
+        } else if (!strcmp(allocations, "no-padding")) {
+            void *ptr = NULL;
+            fake_page_size(2 * MIB);
+            assert(aclrtMalloc(&ptr, 2 * MIB, 0) == 0);
+            expect_free(3966);
+            assert(aclrtFree(ptr) == 0);
+            expect_free(3968);
+        } else {
+            test_allocations();
+        }
         return 0;
     }
     uint64_t kind = strtoull(argv[1], NULL, 10);

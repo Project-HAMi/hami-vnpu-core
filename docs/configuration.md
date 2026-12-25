@@ -40,7 +40,9 @@ When upgrading the library or changing policy/configuration, stop every process 
 
 Invalid resource settings, failure to identify the current physical card, and inability to initialize a required per-card limiter terminate the intercepted process with status `78`. Spatial resource application/readback failures also terminate with `78`.
 
-HBM admission includes pending allocations; failed allocations roll back their reservation. Freeing an intercepted allocation updates its original card even after a device switch. The virtual allocation hooks cover `aclrtMalloc`, `aclrtMallocAlign32`, `aclrtMallocCached`, and `aclrtMallocWithCfg` through their runtime entry points. Delegation between these entry points is charged once; CANN validates allocation configuration unchanged.
+HBM admission includes pending allocations and refunds failed reservations. Freeing an intercepted allocation updates its original card even after a device switch. Calls delegated between ACL and the runtime are charged once. CANN validates the original allocation configuration.
+
+Virtual ACL allocations include chip padding where applicable and round up to the device page size from `aclrtPointerGetAttributes`. If the query is unavailable, the requested size is used. For 4 KiB device chunks, each [2 MiB driver mapping](https://gitcode.com/cann/driver/blob/e0bb8840578352e51b89630ad0f417c74670bc1e/src/ascend_hal/svm/v2/devmm/devmm_virt_com_heap.h#L21) counts once per process and card until its last chunk is freed. The hook checks the final charge after allocation and releases an over-quota allocation with error `207001`. Driver usage can briefly exceed the quota before this check.
 
 Accounting follows allocations created by the container's local accounting group. Exporting, importing or mapping an existing allocation does not add another charge; externally created memory imported into the container is not charged. Successful frees through `rtFree`, `rtsFree` or `rtFreePhysical` refund the original allocation record. A failed free retains its charge, and address reuse during a concurrent free cannot remove the newer allocation's record.
 

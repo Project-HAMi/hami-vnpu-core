@@ -176,6 +176,7 @@ fn client(tokens: u64, active: bool) -> SchedulerClient {
         collector: OnceLock::new(),
         measurement_lifecycle: Mutex::new(()),
         graph_updates: std::sync::RwLock::new(HashMap::new()),
+        device_mappings: Mutex::default(),
         hbm_handle_map:Mutex::new(HashMap::new()), is_stub:false, sched_policy:SchedPolicy::Dynamic,
     }) }
 }

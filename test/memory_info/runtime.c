@@ -58,10 +58,31 @@ int aclrtGetMemInfo(int kind, size_t *free, size_t *total) {
 }
 
 static unsigned allocations;
+static unsigned releases;
+static uint32_t page_size;
+static uintptr_t next_address;
 static int next_alloc_error, next_free_error, physical_alias;
 static void **scratch_output;
 
 unsigned fake_allocations(void) { return allocations; }
+void fake_address(uintptr_t addr) { next_address = addr; }
+unsigned fake_releases(void) { return releases; }
+void fake_page_size(uint32_t size) { page_size = size; }
+
+int rtGetSocSpec(const char *section, const char *key, char *value, uint32_t len) {
+    const char *mode = getenv("FAKE_TEST_ALLOCATIONS");
+    if (!mode || strcmp(mode, "no-padding") || len < 2 ||
+        strcmp(section, "AICoreSpec") || strcmp(key, "padding_size")) return 207000;
+    memcpy(value, "0", 2);
+    return 0;
+}
+
+int aclrtPointerGetAttributes(const void *ptr, uint32_t *attrs) {
+    if (!ptr || !page_size) return 207000;
+    attrs[1] = 1;
+    attrs[2] = page_size;
+    return 0;
+}
 void fake_scratch_output(void **output) { scratch_output = output; }
 void fake_fail_alloc(int error) { next_alloc_error = error; }
 void fake_fail_free(int error) { next_free_error = error; }
@@ -73,11 +94,14 @@ static int allocate(void **output) {
         next_alloc_error = 0;
         return result;
     }
-    *output = (void *)(uintptr_t)(4096 * ++allocations);
+    ++allocations;
+    *output = (void *)(next_address ? next_address : (uintptr_t)4096 * allocations);
+    next_address = 0;
     return 0;
 }
 
 static int release(void) {
+    ++releases;
     int result = next_free_error;
     next_free_error = 0;
     return result;
