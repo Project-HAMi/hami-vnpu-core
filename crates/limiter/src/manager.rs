@@ -800,6 +800,7 @@ impl ContainerManager {
         // retired contexts to release/reuse their report slots and entry stamps.
         // Only pre-entry delay is idle time; the bounded device drain is valid.
         let measured = if !running.skip_sample
+            && !self.global.has_pending_launches()
             && timely_observations
             && complete
             && all_reported

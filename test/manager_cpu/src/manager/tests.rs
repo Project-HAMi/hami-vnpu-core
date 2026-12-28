@@ -175,6 +175,22 @@ fn begin_measurement(m: &ContainerManager, index: usize) {
         .store(crate::shmem::monotonic_time_us(), Ordering::Release);
 }
 
+fn measure_reported_batch(
+    m: &ContainerManager,
+    plan: &SharePlan,
+    batch: &LocalBatch,
+) -> (u64, u64) {
+    m.local.active_workers.store(1, Ordering::Release);
+    m.local.reports[0].occupied.store(1, Ordering::Release);
+    m.local.tokens_remaining.close();
+    thread::scope(|scope| {
+        let run = scope.spawn(|| m.measure_local_batch(plan, batch));
+        wait_until(|| m.local.state.load(Ordering::Acquire) == STATE_MEASURING);
+        report_tokens(m, 0, batch.id, monotonic_time_us(), 2500, plan.tokens);
+        run.join().unwrap()
+    })
+}
+
 #[test]
 fn report_aggregation_keeps_ordinary_interval_and_token_count() {
     let m = manager(50.0, false, 500);
@@ -813,16 +829,7 @@ fn pending_launch_defers_calibration_across_partial_batches() {
         assert!(batch.mode == BatchMode::WeightedOverlap);
         assert!(batch.skip_sample);
         assert!(a.has_turn());
-        b.local.active_workers.store(1, Ordering::Release);
-        b.local.reports[0].occupied.store(1, Ordering::Release);
-        b.local.tokens_remaining.close();
-        let sample = thread::scope(|scope| {
-            let run = scope.spawn(|| b.measure_local_batch(&other, &batch));
-            wait_until(|| b.local.state.load(Ordering::Acquire) == STATE_MEASURING);
-            report_tokens(&b, 0, batch.id, monotonic_time_us(), 2500, other.tokens);
-            run.join().unwrap()
-        });
-        assert_eq!(sample, (0, 0));
+        assert_eq!(measure_reported_batch(&b, &other, &batch), (0, 0));
         if round == 2 {
             pending.store(0, Ordering::Release);
         }
@@ -832,6 +839,45 @@ fn pending_launch_defers_calibration_across_partial_batches() {
     assert!(sample.mode == BatchMode::Exclusive);
     assert!(!sample.skip_sample);
     assert!(b.has_turn());
+}
+
+#[test]
+fn pending_launch_published_mid_batch_discards_timing() {
+    let global = Box::leak(Box::new(unsafe { std::mem::zeroed::<GlobalRegistry>() }));
+    let [a, b] = [50, 50].map(|weight| peer(global, SchedPolicy::Dynamic, weight));
+    let plan = a.calculate_fair_share();
+    let first = a.start_next_batch(plan.tokens).unwrap();
+    let pool = &a.local.tokens_remaining;
+    a.local.procs[0]
+        .pending_launches
+        .store(1, Ordering::Release);
+    assert!(pool.try_acquire(pool.snapshot(), first.id));
+
+    let other = b.calculate_fair_share();
+    let batch = b.start_next_batch(other.tokens).unwrap();
+    assert!(!batch.skip_sample);
+    assert_eq!(a.measure_local_batch(&plan, &first), (0, 0));
+    assert!(global.has_pending_launches());
+    assert_eq!(measure_reported_batch(&b, &other, &batch), (0, 0));
+}
+
+#[test]
+fn peer_retired_during_handoff_discards_timing() {
+    let global = Box::leak(Box::new(unsafe { std::mem::zeroed::<GlobalRegistry>() }));
+    let [a, b] = [50, 50].map(|weight| peer(global, SchedPolicy::Dynamic, weight));
+    a.start_next_batch(100).unwrap();
+    let slot = &global.slots[a.my_global_idx.unwrap()];
+    slot.last_heartbeat.store(
+        monotonic_time_us() - GLOBAL_WATCHDOG_TIMEOUT_US - 1,
+        Ordering::Release,
+    );
+    assert!(!global.has_pending_launches());
+
+    let plan = b.calculate_fair_share();
+    let batch = b.start_next_batch(plan.tokens).unwrap();
+    assert_eq!(slot.is_active.load(Ordering::Acquire), 0);
+    assert!(global.has_pending_launches());
+    assert_eq!(measure_reported_batch(&b, &plan, &batch), (0, 0));
 }
 
 #[test]
@@ -910,15 +956,7 @@ fn dynamic_batch_finishes_and_updates_timing_after_handoff() {
     let batch = a.start_next_batch(plan.tokens).unwrap();
     assert!(b.has_turn());
     let heartbeat = global.lock_timestamp.load(Ordering::Acquire);
-    a.local.active_workers.store(1, Ordering::Release);
-    a.local.reports[0].occupied.store(1, Ordering::Release);
-    a.local.tokens_remaining.close();
-    let sample = thread::scope(|scope| {
-        let run = scope.spawn(|| a.measure_local_batch(&plan, &batch));
-        wait_until(|| a.local.state.load(Ordering::Acquire) == STATE_MEASURING);
-        report_tokens(&a, 0, batch.id, monotonic_time_us(), 2500, plan.tokens);
-        run.join().unwrap()
-    });
+    let sample = measure_reported_batch(&a, &plan, &batch);
     assert_eq!(sample, (2500, plan.tokens));
     a.update_local_stats(sample.0, sample.1);
     assert!(a.current_avg_us < DEFAULT_AVG_US);
