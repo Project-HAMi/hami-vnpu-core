@@ -12,6 +12,8 @@
 #include <time.h>
 #include <unistd.h>
 
+#include "runtime_paths.h"
+
 #define MIB (UINT64_C(1024) * 1024)
 extern uint64_t rtMemGetInfoEx(uint64_t, size_t *, size_t *);
 extern int rtMemAlloc(void **, size_t, unsigned, unsigned, void *);
@@ -111,11 +113,15 @@ static void test_runtime(const char *mode) {
     void *p = NULL, *q = NULL;
     fake_page_size(2 * MIB);
     if (!strcmp(mode, "runtime-rts")) {
-        for (int alias = 0; alias < 2; ++alias) {
+        for (unsigned alias = 0; alias < 2; ++alias) {
             fake_runtime_alias(alias);
+            unsigned allocs = fake_runtime_calls(FAKE_RT_MEM_ALLOC);
             assert(rtsMalloc(&p, 64 * MIB, 0, 0, NULL) == 0);
+            assert(fake_runtime_calls(FAKE_RT_MEM_ALLOC) == allocs + alias);
             expect_free(3904);
+            unsigned frees = fake_runtime_calls(FAKE_RT_FREE);
             assert(rtsFree(p) == 0);
+            assert(fake_runtime_calls(FAKE_RT_FREE) == frees + alias);
             expect_free(3968);
         }
     } else if (!strcmp(mode, "runtime-pages")) {
@@ -148,25 +154,31 @@ static void test_runtime(const char *mode) {
         assert(rtDvppFree(p) == 0);
         assert(rtFree(q) == 0);
     } else if (!strcmp(mode, "runtime-sync-free")) {
-        for (int alias = 0; alias < 2; ++alias) {
+        for (unsigned alias = 0; alias < 2; ++alias) {
             fake_runtime_alias(alias);
             assert(rtMemAlloc(&p, 64 * MIB, 0, 0, NULL) == 0);
+            unsigned frees = fake_runtime_calls(FAKE_RT_FREE);
             fake_fail_free(123);
             assert(rtFreeWithDevSync(p) == 123);
+            assert(fake_runtime_calls(FAKE_RT_FREE) == frees + alias);
             expect_free(3904);
             assert(rtFreeWithDevSync(p) == 0);
+            assert(fake_runtime_calls(FAKE_RT_FREE) == frees + 2 * alias);
             expect_free(3968);
         }
     } else {
         assert(!strcmp(mode, "runtime-physical-free"));
         assert(rtsMemFreePhysical(NULL) == 107000);
-        for (int alias = 0; alias < 2; ++alias) {
+        for (unsigned alias = 0; alias < 2; ++alias) {
             fake_runtime_alias(alias);
             assert(rtsMemMallocPhysical(&p, 128 * MIB, 0x1001, NULL) == 0);
+            unsigned frees = fake_runtime_calls(FAKE_RT_FREE_PHYSICAL);
             fake_fail_free(123);
             assert(rtsMemFreePhysical(&p) == 123 && p);
+            assert(fake_runtime_calls(FAKE_RT_FREE_PHYSICAL) == frees + alias);
             expect_free(3840);
             assert(rtsMemFreePhysical(&p) == 0 && !p);
+            assert(fake_runtime_calls(FAKE_RT_FREE_PHYSICAL) == frees + 2 * alias);
             expect_free(3968);
         }
     }
@@ -411,10 +423,12 @@ static void test_allocations(void) {
     struct { uint32_t kind, allocation, attr, device, location; uint64_t reserve; } port = {
         .device = 1, .location = 1,
     };
-    for (int alias = 0; alias <= 1; ++alias) {
+    for (unsigned alias = 0; alias < 2; ++alias) {
         void *retained = NULL;
         fake_physical_alias(alias);
+        unsigned allocs = fake_runtime_calls(FAKE_RT_MALLOC_PHYSICAL);
         assert(aclrtMallocPhysical(&allocation, 3072 * MIB, &port, 0) == 0);
+        assert(fake_runtime_calls(FAKE_RT_MALLOC_PHYSICAL) == allocs + alias);
         expect_free(3968);
         assert(setenv("FAKE_DEVICE", "1", 1) == 0);
         expect_free(896);

@@ -4,6 +4,8 @@
 #include <stdlib.h>
 #include <string.h>
 
+#include "runtime_paths.h"
+
 #define MIB ((size_t)1024 * 1024)
 static unsigned queries, device_queries;
 static uint64_t last_kind;
@@ -66,6 +68,7 @@ static uint32_t page_size;
 static uintptr_t next_address;
 static int next_alloc_error, next_free_error, physical_alias;
 static int runtime_alias;
+static unsigned runtime_calls[FAKE_RUNTIME_PATH_COUNT];
 static uint32_t memory_type = 2;
 static void **scratch_output;
 
@@ -74,6 +77,7 @@ void fake_address(uintptr_t addr) { next_address = addr; }
 unsigned fake_releases(void) { return releases; }
 void fake_page_size(uint32_t size) { page_size = size; }
 void fake_runtime_alias(int enabled) { runtime_alias = enabled; }
+unsigned fake_runtime_calls(enum fake_runtime_path path) { return runtime_calls[path]; }
 
 int rtPointerGetAttributes(uint32_t *attrs, const void *ptr) {
     if (!ptr || !page_size) return 207000;
@@ -149,6 +153,7 @@ static int validate_malloc_config(uint64_t config) {
 
 uint64_t rtMemAlloc(uint64_t output, uint64_t size, uint32_t policy,
                     uint32_t flags, uint64_t config) {
+    ++runtime_calls[FAKE_RT_MEM_ALLOC];
     (void)size; (void)policy;
     memory_type = flags == 1 ? 4 : 2;
     int result = validate_malloc_config(config);
@@ -196,6 +201,7 @@ int aclrtFree(void *address) {
 }
 
 uint64_t rtFree(uint64_t address) {
+    ++runtime_calls[FAKE_RT_FREE];
     (void)address;
     return (uint64_t)release();
 }
@@ -204,7 +210,9 @@ uint64_t rtFreeWithDevSync(uint64_t address) {
     return runtime_alias ? rtFree(address) : (uint64_t)release();
 }
 
-uint64_t rtsFree(uint64_t address) { return rtFree(address); }
+uint64_t rtsFree(uint64_t address) {
+    return runtime_alias ? rtFree(address) : (uint64_t)release();
+}
 uint64_t rtDvppFree(uint64_t address) { return rtFree(address); }
 
 uint64_t rtsMemMallocPhysical(void **handle, size_t size, uint32_t policy, void *cfg) {
@@ -213,6 +221,7 @@ uint64_t rtsMemMallocPhysical(void **handle, size_t size, uint32_t policy, void 
 }
 
 uint64_t rtFreePhysical(void *handle) {
+    ++runtime_calls[FAKE_RT_FREE_PHYSICAL];
     (void)handle;
     return (uint64_t)release();
 }
@@ -229,6 +238,7 @@ int aclrtFreeWithDevSync(void *address) {
 }
 
 uint64_t rtMallocPhysical(uint64_t output, uint64_t size, uint64_t prop, uint64_t flags) {
+    ++runtime_calls[FAKE_RT_MALLOC_PHYSICAL];
     (void)size; (void)prop; (void)flags;
     return (uint64_t)allocate((void **)(uintptr_t)output);
 }
