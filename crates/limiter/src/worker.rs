@@ -1745,26 +1745,17 @@ impl SchedulerClient {
         ledger_total(self.inner.shmem).unwrap_or(u64::MAX)
     }
 
-    /// Write the quota-adjusted free and total HBM sizes to the output pointers.
-    ///
-    /// # Safety
-    /// `free` and `total` must be aligned, writable pointers to `usize` values
-    /// for the duration of this call, with no concurrent access to those values.
-    pub unsafe fn get_hbm_info(&self, free: *mut usize, total: *mut usize) {
+    /// Return (free, total) quota bounds in bytes for a limited card.
+    pub fn hbm_quota_info(&self) -> Option<(usize, usize)> {
         let shmem = self.inner.shmem;
-
         let quota = shmem.memory_limit.load(Ordering::Relaxed) as usize;
+        if quota == 0 {
+            return None;
+        }
         let used = ledger_total(shmem).unwrap_or(u64::MAX) as usize;
         let overhead_bytes = VIRTUAL_OVERHEAD_MB * 1024 * 1024;
-
-        let logical_free = quota.saturating_sub(used);
-
-        let reported_free = logical_free.saturating_sub(overhead_bytes);
-
-        unsafe {
-            *total = quota;
-            *free = reported_free;
-        }
+        let free = quota.saturating_sub(used).saturating_sub(overhead_bytes);
+        Some((free, quota))
     }
 
     pub fn is_hbm_limited(&self) -> bool {
@@ -2003,10 +1994,7 @@ mod tests {
         let other = test_client_on_device(second, 7);
         assert_eq!(client.check_memory_quota(256 * mib), 0);
         assert_eq!(other.check_memory_quota(512 * mib), 0);
-        let (mut free, mut total) = (0usize, 0usize);
-        unsafe {
-            client.get_hbm_info(&mut free, &mut total);
-        }
+        let (free, total) = client.hbm_quota_info().unwrap();
         assert_eq!(total as u64, 1024 * mib);
         assert_eq!(free as u64, (1024 - 256 - 128) * mib);
         assert_eq!(ledger_total(first), Some(256 * mib));

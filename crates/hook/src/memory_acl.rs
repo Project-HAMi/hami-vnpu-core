@@ -7,9 +7,25 @@ use limiter::worker::{AclCharge, AllocationKind};
 
 use crate::memory::{self, AclAllocator};
 
-/// Linked calls and an explicit AscendCL handle can resolve to different SDK libraries.
-macro_rules! acl_hook {
-    ($name:ident($($arg:ident: $ty:ty),+ $(,)?) |$native:ident| $body:block) => {
+/// Declare the linked export and explicit-handle binding together. The two
+/// calls may resolve to different SDK libraries.
+macro_rules! acl_hooks {
+    ($($name:ident($($arg:ident: $ty:ty),+ $(,)?) |$native:ident| $body:block)+) => {
+        $(acl_hooks!(@declare $name($($arg: $ty),+) |$native| $body);)+
+
+        #[cfg(all(target_os = "linux", target_env = "gnu", any(target_arch = "aarch64", target_arch = "x86_64")))]
+        pub(crate) fn binding(name: &[u8]) -> Option<crate::dlsym::Binding> {
+            $(if name == stringify!($name).as_bytes() {
+                return Some(crate::dlsym::Binding {
+                    linked: $name as *mut c_void,
+                    explicit: $name::invoke::<true> as *mut c_void,
+                    cache: &$name::HANDLE,
+                });
+            })+
+            None
+        }
+    };
+    (@declare $name:ident($($arg:ident: $ty:ty),+) |$native:ident| $body:block) => {
         #[unsafe(no_mangle)]
         /// # Safety
         /// The arguments must satisfy the corresponding native AscendCL contract.
@@ -34,36 +50,6 @@ macro_rules! acl_hook {
         }
     };
 }
-
-macro_rules! memory_symbols {
-    ($($name:ident),+ $(,)?) => {
-        #[cfg(all(target_os = "linux", target_env = "gnu", any(target_arch = "aarch64", target_arch = "x86_64")))]
-        pub(crate) fn binding(name: &[u8]) -> Option<crate::dlsym::Binding> {
-            $(if name == stringify!($name).as_bytes() {
-                return Some(crate::dlsym::Binding {
-                    linked: $name as *mut c_void,
-                    explicit: $name::invoke::<true> as *mut c_void,
-                    cache: &$name::HANDLE,
-                });
-            })+
-            None
-        }
-    };
-}
-
-memory_symbols!(
-    aclrtMalloc,
-    aclrtMallocAlign32,
-    aclrtMallocCached,
-    aclrtMallocWithCfg,
-    aclrtMallocForTaskScheduler,
-    aclrtMallocPhysical,
-    aclrtFree,
-    aclrtFreeWithDevSync,
-    aclrtFreePhysical,
-    aclrtMemRetainAllocationHandle,
-    aclrtGetMemInfo,
-);
 
 /// An explicit allocator may need rollback before the application looks up aclrtFree.
 fn rollback<const EXPLICIT: bool>(allocator: &AtomicPtr<c_void>, pointer: *mut c_void) -> i32 {
@@ -169,34 +155,6 @@ macro_rules! allocate {
     }};
 }
 
-macro_rules! virtual_allocators {
-    ($($name:ident => $padded:literal),+ $(,)?) => {
-        $(
-            acl_hook!($name(output: *mut *mut c_void, size: usize, policy: i32) |native| {
-                let huge_1g = matches!(policy, 6 | 7);
-                allocate!(output, size, $padded && !huge_1g, native)
-            });
-        )+
-    };
-}
-
-virtual_allocators!(aclrtMalloc => true, aclrtMallocAlign32 => false, aclrtMallocCached => true);
-
-macro_rules! configured_allocators {
-    ($($name:ident),+ $(,)?) => {
-        $(
-            acl_hook!($name(output: *mut *mut c_void, size: usize, policy: i32, config: *mut c_void) |native| {
-                if output.is_null() || size == 0 || !limiter::config::vnpu_configuration_requested() {
-                    return native() as i32;
-                }
-                allocate!(output, size, false, native)
-            });
-        )+
-    };
-}
-
-configured_allocators!(aclrtMallocWithCfg, aclrtMallocForTaskScheduler);
-
 #[repr(C)]
 struct PhysicalMemProp {
     _handle_type: i32,
@@ -209,50 +167,72 @@ struct PhysicalMemProp {
 
 const ACL_MEM_LOCATION_TYPE_DEVICE: i32 = 1;
 
-acl_hook!(aclrtMallocPhysical(
-    handle: *mut *mut c_void,
-    size: usize,
-    prop: *const c_void,
-    flags: u64,
-) |native| {
-    if handle.is_null()
-        || size == 0
-        || prop.is_null()
-        || !limiter::config::vnpu_configuration_requested()
-    {
-        return native() as i32;
-    }
-    let prop = prop.cast::<PhysicalMemProp>();
-    let location_type = unsafe { std::ptr::addr_of!((*prop).location_type).read_unaligned() };
-    if location_type != ACL_MEM_LOCATION_TYPE_DEVICE {
-        return native() as i32;
-    }
-    let location_id = unsafe { std::ptr::addr_of!((*prop).location_id).read_unaligned() };
-    let Some(device) = i32::try_from(location_id)
-        .ok()
-        .and_then(memory::valid_device)
-    else {
-        return native() as i32;
-    };
-    memory::allocate_physical(handle as u64, size as u64, device, false, native) as i32
-});
-
-macro_rules! free_wrappers {
-    ($($name:ident => $kind:ident),+ $(,)?) => {
-        $(
-            acl_hook!($name(handle: *mut c_void) |native| {
-                memory::free_with_accounting(handle as u64, AllocationKind::$kind, native) as i32
-            });
-        )+
-    };
+fn configured_allocation(output: *mut *mut c_void, size: usize) -> bool {
+    !output.is_null() && size != 0 && limiter::config::vnpu_configuration_requested()
 }
 
-free_wrappers!(aclrtFree => Virtual, aclrtFreeWithDevSync => Virtual, aclrtFreePhysical => Physical);
-
-acl_hook!(aclrtMemRetainAllocationHandle(address: *mut c_void, handle: *mut *mut c_void) |native| {
-    memory::retain_with_accounting(handle as u64, native) as i32
-});
-
-acl_hook!(aclrtGetMemInfo(attr: i32, free: *mut usize, total: *mut usize) |native| {
-    unsafe { memory::query_hbm(free, total, native) as i32 }
-});
+acl_hooks! {
+    aclrtMalloc(output: *mut *mut c_void, size: usize, policy: i32) |native| {
+        allocate!(output, size, !matches!(policy, 6 | 7), native)
+    }
+    aclrtMallocAlign32(output: *mut *mut c_void, size: usize, policy: i32) |native| {
+        allocate!(output, size, false, native)
+    }
+    aclrtMallocCached(output: *mut *mut c_void, size: usize, policy: i32) |native| {
+        allocate!(output, size, !matches!(policy, 6 | 7), native)
+    }
+    aclrtMallocWithCfg(
+        output: *mut *mut c_void, size: usize, policy: i32, config: *mut c_void,
+    ) |native| {
+        if !configured_allocation(output, size) {
+            return native() as i32;
+        }
+        allocate!(output, size, false, native)
+    }
+    aclrtMallocForTaskScheduler(
+        output: *mut *mut c_void, size: usize, policy: i32, config: *mut c_void,
+    ) |native| {
+        if !configured_allocation(output, size) {
+            return native() as i32;
+        }
+        allocate!(output, size, false, native)
+    }
+    aclrtMallocPhysical(
+        handle: *mut *mut c_void,
+        size: usize,
+        prop: *const c_void,
+        flags: u64,
+    ) |native| {
+        if !configured_allocation(handle, size) || prop.is_null() {
+            return native() as i32;
+        }
+        let prop = prop.cast::<PhysicalMemProp>();
+        let location_type = unsafe { std::ptr::addr_of!((*prop).location_type).read_unaligned() };
+        if location_type != ACL_MEM_LOCATION_TYPE_DEVICE {
+            return native() as i32;
+        }
+        let location_id = unsafe { std::ptr::addr_of!((*prop).location_id).read_unaligned() };
+        let Some(device) = i32::try_from(location_id)
+            .ok()
+            .and_then(memory::valid_device)
+        else {
+            return native() as i32;
+        };
+        memory::allocate_physical(handle as u64, size as u64, device, false, native) as i32
+    }
+    aclrtFree(handle: *mut c_void) |native| {
+        memory::free_with_accounting(handle as u64, AllocationKind::Virtual, native) as i32
+    }
+    aclrtFreeWithDevSync(handle: *mut c_void) |native| {
+        memory::free_with_accounting(handle as u64, AllocationKind::Virtual, native) as i32
+    }
+    aclrtFreePhysical(handle: *mut c_void) |native| {
+        memory::free_with_accounting(handle as u64, AllocationKind::Physical, native) as i32
+    }
+    aclrtMemRetainAllocationHandle(address: *mut c_void, handle: *mut *mut c_void) |native| {
+        memory::retain_with_accounting(handle as u64, native) as i32
+    }
+    aclrtGetMemInfo(attr: i32, free: *mut usize, total: *mut usize) |native| {
+        unsafe { memory::query_hbm(free, total, native) as i32 }
+    }
+}

@@ -15,44 +15,21 @@ import re
 import subprocess
 import sys
 
+from hook_abi import ACL_SPATIAL_HOOKS, GRAPH_HOOKS, exports, require_hook_exports
 
-RUNTIME_HOOKS = {
-    "rtAicpuKernelLaunchExWithArgs", "rtAicpuKernelLaunchWithFlag",
-    "rtKernelLaunchWithFlagV2", "rtKernelLaunchWithHandleV2", "rtModelExecute",
-    "rtMalloc", "rtMallocCached", "rtMemAlloc", "rtsMalloc", "rtMallocPhysical",
-    "rtFreePhysical", "rtsMemMallocPhysical", "rtsMemFreePhysical",
-    "rtFree", "rtsFree", "rtFreeWithDevSync", "rtMemGetInfoEx",
-    "rtDvppMalloc", "rtDvppMallocWithFlag", "rtDvppFree", "rtMemRetainAllocationHandle",
-    "rtSetDevice", "rtCtxSetCurrent", "rtStreamCreate", "rtStreamCreateWithFlags",
-    "rtStreamCreateWithConfig", "rtStreamDestroy", "rtStreamDestroyForce",
-    "rtCtxCreate", "rtCtxDestroy", "rtDeviceReset", "rtDeviceResetEx",
-    "rtDeviceResetWithoutTsd", "rtDeviceResetForce",
-}
 RUNTIME_LINK_APIS = {
     "rtStreamCreate", "rtEventCreate", "rtEventRecord", "rtStreamWaitEvent",
     "rtStreamSynchronize", "rtEventElapsedTime", "rtSetDevice", "rtGetDevice",
     "rtDeviceSynchronize", "rtStreamGetCaptureInfo", "rtGetDevicePhyIdByIndex",
     "rtCtxGetCurrent",
 }
-ACL_HOOKS = {
-    "aclrtSetDevice", "aclrtSetCurrentContext", "aclrtResetDevice",
-    "aclrtResetDeviceForce", "aclrtSetDeviceResLimit", "aclrtResetDeviceResLimit",
-    "aclrtSetStreamResLimit", "aclrtResetStreamResLimit",
-    "aclrtCreateStream", "aclrtCreateStreamWithConfig", "aclrtCreateStreamV2", "aclrtDestroyStream",
-    "aclrtDestroyStreamForce", "aclrtCreateContext", "aclrtDestroyContext",
-}
-SPATIAL_APIS = ACL_HOOKS | {
+SPATIAL_APIS = ACL_SPATIAL_HOOKS | {
     "aclrtGetDevice", "aclrtGetDeviceResLimit", "aclrtGetStreamResLimit",
 }
 # Some SDK headers declare optional creation variants that the corresponding
 # runtime does not export. Their interceptors are only used when native callers
 # use that variant; they are not hard-linked requirements of libvnpu.
 OPTIONAL_RUNTIME_APIS = {"rtStreamCreateWithConfig"}
-GRAPH_HOOKS = {
-    "aclmdlRIExecute", "aclmdlRIExecuteAsync",
-    "aclmdlRICaptureTaskUpdateBegin", "aclmdlRICaptureTaskUpdateEnd",
-    "rtsStreamBeginTaskUpdate", "rtsStreamEndTaskUpdate",
-}
 OPTIONAL_TIMING_APIS = {
     "aclrtCreateEventExWithFlag", "aclrtQueryEventStatus", "aclrtCtxGetCurrentDefaultStream",
     "aclrtEventGetTimestamp",
@@ -74,15 +51,6 @@ def sha256(path):
         for chunk in iter(lambda: stream.read(1024 * 1024), b""):
             digest.update(chunk)
     return digest.hexdigest()
-
-
-def exports(path, env):
-    names = set()
-    for line in run("readelf", "--dyn-syms", "--wide", str(path), env=env).splitlines():
-        fields = line.split()
-        if len(fields) >= 8 and fields[4] in {"GLOBAL", "WEAK"} and fields[6] != "UND":
-            names.add(fields[7].split("@", 1)[0])
-    return names
 
 
 def require_symbols(path, expected, env):
@@ -160,8 +128,7 @@ def validate(args):
     eager = {"libruntime.so", "libascendcl.so", "libdcmi.so"}.intersection(needed)
     if eager:
         raise ValueError("unexpected eager SDK dependencies: " + ", ".join(sorted(eager)))
-    hook_exports = RUNTIME_HOOKS | ACL_HOOKS | GRAPH_HOOKS | {"dlsym"}
-    require_symbols(library, hook_exports, env)
+    hook_exports = require_hook_exports(library, env)
     require_symbols(runtime, RUNTIME_LINK_APIS | {
         "rtCtxSetCurrent", "rtStreamCreateWithFlags",
         "rtStreamDestroy", "rtStreamDestroyForce", "rtCtxCreate", "rtCtxDestroy",

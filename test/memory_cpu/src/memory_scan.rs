@@ -112,14 +112,13 @@ fn memory_query_preserves_pending_reservations_and_128mib_overhead() {
     // A stale compatibility aggregate must not hide owned pending bytes.
     c.inner.shmem.memory_used.store(228 * MIB, Ordering::Release);
     proc_mock::set(&[(me(), Answer::Unreadable), (other(1), Answer::Live)]);
-    let (mut free, mut total) = (usize::MAX, usize::MAX);
-    unsafe { c.get_hbm_info(&mut free, &mut total) };
+    let (free, total) = c.hbm_quota_info().unwrap();
     assert_eq!(512 * MIB as usize, total);
     assert_eq!(84 * MIB as usize, free);
     assert_eq!(300 * MIB, ledger_total(c.inner.shmem).unwrap());
     assert!(proc_mock::calls().is_empty());
     assert_eq!(RT_ERROR_NONE, c.check_memory_quota(198 * MIB));
-    unsafe { c.get_hbm_info(&mut free, &mut total) };
+    let (free, total) = c.hbm_quota_info().unwrap();
     assert_eq!(512 * MIB as usize, total);
     assert_eq!(0, free); // 14MiB logical free still reports zero after 128MiB overhead.
     assert_compute_unchanged(c.inner.shmem);
@@ -164,6 +163,7 @@ fn unlimited_quota_does_not_gain_scans_or_reservations() {
     let c = client(0, u64::MAX);
     proc_mock::set(&[(me(), Answer::Unreadable)]);
     assert_eq!(RT_ERROR_NONE, c.check_memory_quota(u64::MAX));
+    assert_eq!(None, c.hbm_quota_info());
     assert_eq!(u64::MAX, c.inner.shmem.memory_used.load(Ordering::Acquire));
     assert!(proc_mock::calls().is_empty());
     assert_compute_unchanged(c.inner.shmem);
@@ -225,9 +225,7 @@ fn pending_allocation_is_charged_before_handle_publication_and_cannot_be_erased(
     assert_eq!(0, c.check_memory_quota(80));
     assert_eq!(80, c.inner.shmem.procs[0].hbm_used[0].load(Ordering::Acquire));
     assert_eq!(RT_ERROR_MEMORY_ALLOCATION, c.check_memory_quota(21));
-    let (mut free, mut total) = (0, 0);
-    unsafe { c.get_hbm_info(&mut free, &mut total) };
-    assert_eq!(100, total);
+    assert_eq!(Some((0, 100)), c.hbm_quota_info());
     assert_eq!(80, c.inner.shmem.memory_used.load(Ordering::Acquire));
     c.post_alloc_hbm(0, 80, RT_ERROR_MEMORY_ALLOCATION);
     assert_eq!(0, c.inner.shmem.memory_used.load(Ordering::Acquire));

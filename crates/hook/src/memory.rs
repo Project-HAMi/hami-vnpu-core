@@ -421,6 +421,7 @@ pub(crate) unsafe fn configured_device(cfg: u64) -> Result<Option<i32>, ()> {
         .transpose()
 }
 
+/// Run the native query before selecting a card or reading its quota.
 /// On native success, both non-null outputs must be writable for a byte count.
 pub(crate) unsafe fn query_hbm(
     free: *mut usize,
@@ -454,15 +455,34 @@ pub(crate) unsafe fn query_hbm(
         crate::spatial::mark_device_use();
     }
     let client = crate::client_for_physical(physical);
-    if client.is_hbm_limited() {
-        let (mut quota_free, mut quota_total) = (0, 0);
+    if let Some((quota_free, quota_total)) = client.hbm_quota_info() {
         unsafe {
-            client.get_hbm_info(&mut quota_free, &mut quota_total);
             *free = (*free).min(quota_free);
             *total = (*total).min(quota_total);
         }
     }
     result
+}
+
+#[allow(non_snake_case)]
+#[unsafe(no_mangle)]
+/// # Safety
+/// The output pointers must satisfy the CANN API's writable output contract.
+pub unsafe extern "C" fn rtMemGetInfoEx(
+    mem_info_type: u64,
+    free: *mut usize,
+    total: *mut usize,
+) -> u64 {
+    let native = || {
+        passthrough!(
+            "rtMemGetInfoEx",
+            (u64, *mut usize, *mut usize),
+            mem_info_type,
+            free,
+            total
+        )
+    };
+    unsafe { query_hbm(free, total, native) }
 }
 
 // Free/retain aliases use a separate stack from allocation output pointers.
