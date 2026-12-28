@@ -59,6 +59,9 @@ The 32 per-worker measurement-entry timestamps remain at offset 6256.
 A 32-entry admitted-launch count array starts at offset 6512. Workers publish
 these counts with their completed reports. Timing averages exclude debited
 reservations rejected by the admission post-check.
+Dynamic workers count outstanding native submissions in the former padding at
+byte 76 of each process slot. Managers publish one bit per slot in the former
+global padding at offsets 4 and 2844. Neither mapping changes size.
 Permanent publication failure stops the manager and releases its lease through
 supervisor cleanup before the next bounded election retry.
 Use a filesystem supporting hard links for both shared-memory directories.
@@ -141,6 +144,9 @@ Linux time namespace。共享本地文件的进程还必须处在同一 PID name
 32 个 worker 的测量入口时间戳仍从偏移 6256 开始。
 偏移 6512 新增 32 个实际准入计数，与完成报告的 batch 一起发布。
 耗时均值使用这些计数，排除扣款后被准入复核拒绝的预留。
+Dynamic worker 用进程槽位偏移 76 的原填充区记录未返回的原生提交数。
+Manager 用全局偏移 4 和 2844 的原填充区发布每个调度槽位的标记，每个槽位占一位。
+两个共享内存文件的大小均保持不变。
 永久发布失败会退出 manager，由 supervisor 清理租约后再按有界周期重试选主。
 两个共享内存目录都需要支持硬链接。共享文件只供本次节点启动期间的参与者使用，
 节点重启后应使用新文件恢复业务。

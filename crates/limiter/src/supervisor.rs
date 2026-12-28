@@ -13,13 +13,13 @@ use std::time::Duration;
 
 use log::{info, warn};
 
-use crate::config::ManagerConfig;
+use crate::config::{MANAGER_POLL_MS, ManagerConfig};
 use crate::manager::ContainerManager;
 use crate::registry_lock::RegistryLock;
 use crate::shmem::setup;
 use crate::shmem::{
-    GlobalRegistry, LocalContainerShmem, MAX_MANAGERS, REGISTRY_PROTOCOL, STATE_IDLE, futex,
-    heartbeat_is_fresh, monotonic_time_us,
+    GlobalRegistry, LocalContainerShmem, REGISTRY_PROTOCOL, STATE_IDLE, futex, heartbeat_is_fresh,
+    monotonic_time_us,
 };
 use crate::worker::proc_alive;
 use std::sync::Arc;
@@ -29,14 +29,13 @@ use std::sync::Arc;
 /// and well above the sub-millisecond window between winning election and the first
 /// heartbeat write.
 const TAKEOVER_TIMEOUT_US: u64 = crate::config::MANAGER_HEARTBEAT_TIMEOUT_US;
-/// How long to sleep between election attempts / watch polls.
-const POLL_MS: u64 = 500;
 
 /// A process must live at least this long before it may contend for the manager role.
 /// `ld.so.preload` loads libvnpu into every process — including the short-lived helper
 /// subprocesses CANN/torch spawn (TBE compilers etc.). Without this gate each one won the
 /// election then exited, thrashing the manager (~45 takeovers/s). Real workers clear it easily.
 const MANAGER_MIN_AGE_SECS: u64 = 3;
+const _: () = assert!(MANAGER_MIN_AGE_SECS * 1_000_000 <= TAKEOVER_TIMEOUT_US);
 
 /// Entry point for the supervisor thread. Never returns under normal operation
 /// (loops forever electing/watching); returns early only when this process cannot or
@@ -144,7 +143,8 @@ fn run_configured(physical_device_id: Option<u32>) {
             };
             let predecessor_generation = local.manager_generation.load(Ordering::Acquire);
             if let Some(old_pid) = try_become_manager(local, my_pid) {
-                reclaim_stale_global_slot(global, local, old_pid, predecessor_generation);
+                let predecessor =
+                    reclaim_stale_global_slot(global, local, old_pid, predecessor_generation);
                 // Former queue_tail is now a registry-wide lease sequence. Zero
                 // remains reserved for uninitialized/legacy registrations.
                 let Some(generation) = global.queue_tail.load(Ordering::Relaxed).checked_add(1)
@@ -162,13 +162,14 @@ fn run_configured(physical_device_id: Option<u32>) {
                 local.tokens_remaining.close();
                 local.state.store(STATE_IDLE, Ordering::Release);
                 futex::wake_all(&local.state);
-                let manager = ContainerManager::new(
+                let manager = ContainerManager::new_with_predecessor(
                     global,
                     local,
                     my_pid,
                     cfg.clone(),
                     registry.clone(),
                     generation,
+                    predecessor,
                 );
                 if manager.is_none() {
                     local.manager_pid.store(0, Ordering::Release);
@@ -185,7 +186,7 @@ fn run_configured(physical_device_id: Option<u32>) {
             // Drop fences cleanup against the current generation while holding
             // the same transaction as takeover; an old manager cannot reset it.
         }
-        thread::sleep(Duration::from_millis(POLL_MS));
+        thread::sleep(Duration::from_millis(MANAGER_POLL_MS));
     }
 }
 
@@ -259,35 +260,25 @@ fn manager_alive(local: &LocalContainerShmem, owner_pid: i32) -> bool {
     heartbeat_is_fresh(now, hb, TAKEOVER_TIMEOUT_US)
 }
 
-/// On takeover, clear the dead predecessor's global registry slot so other pods don't
-/// count this pod's priority more than once. `old_pid` is the manager we took over from;
-/// `0` (fast-path win) means there is no predecessor, so nothing is reclaimed. Clearing is
-/// gated on the slot still belonging to `old_pid`: this prevents a fresh pod — whose
-/// `manager_global_idx` is still the zeroed default 0 — from wiping another live pod's
-/// `global.slots[0]`, and leaves a since-reused slot untouched.
+/// Only a matching predecessor may transfer its reserved slot to the new manager.
 fn reclaim_stale_global_slot(
     global: &GlobalRegistry,
     local: &LocalContainerShmem,
     old_pid: i32,
     old_generation: u32,
-) {
+) -> Option<usize> {
     if old_pid == 0 {
-        return;
+        return None;
     }
-    let idx = local.manager_global_idx.load(Ordering::Acquire);
-    if idx < 0 || idx as usize >= MAX_MANAGERS {
-        return;
-    }
-    let slot = &global.slots[idx as usize];
+    let idx = local.manager_global_idx.load(Ordering::Acquire) as usize;
+    let slot = global.slots.get(idx)?;
     if slot.pid.load(Ordering::Acquire) == old_pid
         && slot.generation.load(Ordering::Acquire) == old_generation
     {
-        slot.is_active.store(0, Ordering::Release);
-        warn!(
-            "[Supervisor] cleared stale global slot {} of dead manager {}",
-            idx, old_pid
-        );
+        global.retire_manager(idx);
+        return Some(idx);
     }
+    None
 }
 
 /// Block every signal on the calling thread so signals are delivered to the AI app's
@@ -303,6 +294,27 @@ fn block_all_signals() {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn takeover_only_reserves_the_matching_predecessor() {
+        let global: GlobalRegistry = unsafe { std::mem::zeroed() };
+        let local: LocalContainerShmem = unsafe { std::mem::zeroed() };
+        local.manager_global_idx.store(63, Ordering::Relaxed);
+        let slot = &global.slots[63];
+        slot.pid.store(42, Ordering::Relaxed);
+        slot.generation.store(7, Ordering::Relaxed);
+        slot.dynamic_generation.store(7, Ordering::Relaxed);
+        slot.last_heartbeat
+            .store(monotonic_time_us(), Ordering::Relaxed);
+        slot.is_active.store(1, Ordering::Release);
+        assert_eq!(reclaim_stale_global_slot(&global, &local, 42, 6), None);
+        assert_eq!(reclaim_stale_global_slot(&global, &local, 41, 7), None);
+        assert_eq!(slot.is_active.load(Ordering::Acquire), 1);
+        assert!(!global.has_pending_launches());
+        assert_eq!(reclaim_stale_global_slot(&global, &local, 42, 7), Some(63));
+        assert_eq!(slot.is_active.load(Ordering::Acquire), 0);
+        assert!(global.has_pending_launches());
+    }
 
     #[test]
     fn election_invalidates_ready_state_before_new_configuration() {
