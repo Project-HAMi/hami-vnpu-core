@@ -1,3 +1,4 @@
+#define _POSIX_C_SOURCE 200809L
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -33,6 +34,8 @@ static uint64_t mem_info(uint64_t kind, size_t *free, size_t *total) {
     ++queries;
     last_kind = kind;
     if (!free || !total) return 101;
+    const char *device = getenv("FAKE_QUERY_SELECT_DEVICE");
+    if (device && setenv("FAKE_DEVICE", device, 1) != 0) abort();
     switch (kind) {
         case 0: *free = 1024 * MIB; *total = 2048 * MIB; return 0;
         case 1: *free = 6144 * MIB; *total = 8192 * MIB; return 0;

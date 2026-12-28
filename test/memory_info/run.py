@@ -3,19 +3,24 @@
 
 CANN and per-card accounting state are controlled fixtures; no NPU is required.
 """
+import argparse
 import os
 from pathlib import Path
 import platform
 import shutil
 import subprocess
-import sys
 import tempfile
 
 
 def main():
-    if platform.system() != "Linux" or len(sys.argv) != 2:
-        raise SystemExit("Usage: run.py /absolute/path/to/libvnpu.so (Linux)")
-    library = Path(sys.argv[1]).resolve(strict=True)
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("library", type=Path)
+    parser.add_argument("--case", action="append", default=[], help="Run only this named case, repeatable")
+    args = parser.parse_args()
+    if platform.system() != "Linux":
+        parser.error("the preload probe requires Linux")
+    library = args.library.resolve(strict=True)
+    remaining = set(args.case)
     source = Path(__file__).resolve().parent
     mib = 1024 * 1024
     with tempfile.TemporaryDirectory(prefix="vnpu-memory-info-") as directory:
@@ -35,6 +40,9 @@ def main():
         def case(name, kind, free, total, result=0, settings=None, configured=True,
                  device_queries=1, null_output=0):
             nonlocal count
+            if args.case and name not in remaining:
+                return
+            remaining.discard(name)
             work = root / name
             work.mkdir()
             env = dict(clean, LD_PRELOAD=str(library), LD_LIBRARY_PATH=str(root))
@@ -83,6 +91,14 @@ def main():
              settings={"FAKE_ACL_QUERY": "1", "FAKE_DEVICE": "2"})
         case("acl-unconfigured-query", 1, 6144 * mib, 8192 * mib, configured=False, device_queries=0,
              settings={"FAKE_ACL_QUERY": "1"})
+        for mode, settings in (("runtime", {}), ("acl-linked", {"FAKE_ACL_QUERY": "linked"}),
+                               ("acl-handle", {"FAKE_ACL_QUERY": "handle"})):
+            case(mode + "-query-selects-device", 1, 1920 * mib, 4096 * mib,
+                 settings={**settings, "FAKE_QUERY_SELECT_DEVICE": "1"})
+            case(mode + "-query-leaves-unmapped-device", 1, 6144 * mib, 8192 * mib,
+                 settings={**settings, "FAKE_QUERY_SELECT_DEVICE": "2"})
+            case(mode + "-query-native-error-with-unmapped-device", 99, 333, 444,
+                 result=107001, device_queries=0, settings={**settings, "FAKE_DEVICE": "2"})
         case("acl-allocation-ledger", 1, 0, 0, settings={"FAKE_TEST_ALLOCATIONS": "1", "FAKE_USED_MB": "0"})
         for mode in ("rts", "pages", "shared", "dvpp", "sync-free", "physical-free"):
             name = "runtime-" + mode
@@ -91,6 +107,8 @@ def main():
             case("acl-" + mode, 1, 0, 0, settings={"FAKE_TEST_ALLOCATIONS": mode, "FAKE_USED_MB": "0"})
         for order in ("linked-first", "handle-first", "rollback-first"):
             case("acl-" + order, 1, 0, 0, settings={"FAKE_ACL_HANDLE": order, "FAKE_USED_MB": "0"})
+        if remaining:
+            parser.error("unknown cases: " + ", ".join(sorted(remaining)))
         if failures:
             raise AssertionError(f"{len(failures)}/{count} memory cases failed: {failures}")
         print(f"PASS: {count} native memory cases; fake runtime, no NPU validation")

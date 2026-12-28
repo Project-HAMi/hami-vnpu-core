@@ -477,14 +477,30 @@ int main(int argc, char **argv) {
     size_t free = 111, total = 222;
     size_t *free_out = null_output == 1 ? NULL : &free;
     size_t *total_out = null_output == 2 ? NULL : &total;
-    uint64_t result = getenv("FAKE_ACL_QUERY")
-        ? (uint64_t)aclrtGetMemInfo((int)kind, free_out, total_out)
-        : rtMemGetInfoEx(kind, free_out, total_out);
+    unsigned (*queries)(void) = fake_queries;
+    uint64_t (*last_kind)(void) = fake_last_kind;
+    uint64_t result;
+    const char *acl_query = getenv("FAKE_ACL_QUERY");
+    if (acl_query && !strcmp(acl_query, "handle")) {
+        void *acl = dlopen("libascendcl.so", RTLD_LOCAL | RTLD_NOW);
+        assert(acl);
+        int (*query)(int, size_t *, size_t *) = dlsym(acl, "aclrtGetMemInfo");
+        queries = dlsym(acl, "fake_queries");
+        last_kind = dlsym(acl, "fake_last_kind");
+        assert(query && queries && last_kind);
+        result = (uint64_t)query((int)kind, free_out, total_out);
+        // libruntime and libascendcl have independent native query counters.
+        assert(fake_queries() == 0);
+    } else if (acl_query) {
+        result = (uint64_t)aclrtGetMemInfo((int)kind, free_out, total_out);
+    } else {
+        result = rtMemGetInfoEx(kind, free_out, total_out);
+    }
     if (result != expected_result || free != expected_free || total != expected_total ||
-        fake_queries() != 1 || fake_last_kind() != kind ||
+        queries() != 1 || last_kind() != kind ||
         fake_device_queries() != expected_device_queries) {
         fprintf(stderr, "kind=%" PRIu64 " result=%" PRIu64 " free=%zu total=%zu native_calls=%u device_calls=%u\n",
-                kind, result, free, total, fake_queries(), fake_device_queries());
+                kind, result, free, total, queries(), fake_device_queries());
         return 1;
     }
     if (getenv("FAKE_COLD_QUERY")) {

@@ -295,26 +295,6 @@ pub extern "C" fn rtsFree(ptr: u64) -> u64 {
     })
 }
 
-#[unsafe(no_mangle)]
-/// # Safety
-/// The output pointers must satisfy the CANN API's writable output contract.
-pub unsafe extern "C" fn rtMemGetInfoEx(
-    memInfoType: u64,
-    free: *mut usize,
-    total: *mut usize,
-) -> u64 {
-    let native = || {
-        passthrough!(
-            "rtMemGetInfoEx",
-            (u64, *mut usize, *mut usize),
-            memInfoType,
-            free,
-            total
-        )
-    };
-    unsafe { crate::memory::query_hbm(free, total, native) }
-}
-
 // ACL ABI from CANN 9.1 acl_rt.h; resource enums and aclError are C ints.
 #[unsafe(no_mangle)]
 pub extern "C" fn aclrtSetDevice(device: i32) -> i32 {
