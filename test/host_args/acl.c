@@ -1,6 +1,7 @@
 #define _GNU_SOURCE
 #include <assert.h>
 #include <dlfcn.h>
+#include <stdatomic.h>
 #include <stdint.h>
 #include <stdlib.h>
 #include <sys/wait.h>
@@ -20,6 +21,18 @@ extern int fake_end_task_update(void *);
 static _Thread_local int mode, depth;
 static _Thread_local int graph_delegation, replay_error;
 static _Thread_local int32_t sync_timeout;
+static atomic_int stream_queries;
+int fake_stream_queries(void) { return atomic_load(&stream_queries); }
+int aclrtStreamGetFlags(void *stream, uint32_t *flags) {
+    assert(stream == (void *)0x5678);
+    *flags = 0;
+    return 0;
+}
+int aclrtStreamQuery(void *stream, int *status) {
+    assert(stream == (void *)0x5678);
+    *status = atomic_fetch_add(&stream_queries, 1) == 0 ? 1 : 0;
+    return 0;
+}
 int32_t fake_sync_timeout(void) { return sync_timeout; }
 void fake_mode(int value) { mode = value; }
 void fake_graph_mode(int delegate, int error) {

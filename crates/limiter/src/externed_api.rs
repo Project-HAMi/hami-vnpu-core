@@ -33,6 +33,11 @@ runtime_apis! {
 const ACL_EVENT_TIME_LINE: u32 = 0x8;
 const ACL_EVENT_RECORDED_STATUS_NOT_READY: i32 = 0;
 const ACL_EVENT_RECORDED_STATUS_COMPLETE: i32 = 1;
+const ACL_STREAM_STATUS_COMPLETE: i32 = 0;
+const ACL_STREAM_STATUS_NOT_READY: i32 = 1;
+const ACL_STREAM_PERSISTENT: u32 = 0x04;
+const ACL_STREAM_CPU_SCHEDULE: u32 = 0x10;
+const ACL_STREAM_DEVICE_USE_ONLY: u32 = 0x20;
 
 /// # Safety
 /// The caller must have bound the context that owns the stream on this thread.
@@ -71,6 +76,36 @@ pub unsafe fn query_event_status(event: u64) -> Result<bool, i32> {
     match unsafe { real(event, &mut status) } {
         0 if status == ACL_EVENT_RECORDED_STATUS_COMPLETE => Ok(true),
         0 if status == ACL_EVENT_RECORDED_STATUS_NOT_READY => Ok(false),
+        0 => Err(libc::EINVAL),
+        code => Err(code),
+    }
+}
+
+/// # Safety
+/// The stream must be live and belong to the calling thread's current context.
+pub unsafe fn query_stream_status(stream: u64) -> Result<bool, i32> {
+    type Flags = unsafe extern "C" fn(u64, *mut u32) -> i32;
+    type Query = unsafe extern "C" fn(u64, *mut i32) -> i32;
+    static FLAGS: AtomicPtr<libc::c_void> = AtomicPtr::new(std::ptr::null_mut());
+    static QUERY: AtomicPtr<libc::c_void> = AtomicPtr::new(std::ptr::null_mut());
+    let flags =
+        crate::dynamic::resolve_sdk_symbol(&FLAGS, c"aclrtStreamGetFlags").ok_or(libc::ENOSYS)?;
+    let query =
+        crate::dynamic::resolve_sdk_symbol(&QUERY, c"aclrtStreamQuery").ok_or(libc::ENOSYS)?;
+    let flags: Flags = unsafe { std::mem::transmute(flags) };
+    let query: Query = unsafe { std::mem::transmute(query) };
+    let mut mask = u32::MAX;
+    let rc = unsafe { flags(stream, &mut mask) };
+    if rc != 0 {
+        return Err(rc);
+    }
+    if mask & (ACL_STREAM_PERSISTENT | ACL_STREAM_CPU_SCHEDULE | ACL_STREAM_DEVICE_USE_ONLY) != 0 {
+        return Err(libc::ENOTSUP);
+    }
+    let mut status = ACL_STREAM_STATUS_NOT_READY;
+    match unsafe { query(stream, &mut status) } {
+        0 if status == ACL_STREAM_STATUS_COMPLETE => Ok(true),
+        0 if status == ACL_STREAM_STATUS_NOT_READY => Ok(false),
         0 => Err(libc::EINVAL),
         code => Err(code),
     }

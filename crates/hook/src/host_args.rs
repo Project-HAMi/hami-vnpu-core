@@ -7,12 +7,14 @@ use std::thread::LocalKey;
 use std::time::{Duration, Instant};
 
 use limiter::externed_api::RT_ERROR_NONE;
+use limiter::worker::LaunchKind;
 
 const ACL_ERROR_RT_WAIT_TIMEOUT: i32 = 107019;
 
 thread_local! {
     // A fork child checks its PID before reusing the enclosing native scope.
     static ACL_LAUNCH_PID: Cell<u32> = const { Cell::new(0) };
+    static ACL_SUBMISSION: Cell<Option<(u64, LaunchKind)>> = const { Cell::new(None) };
     static TASK_UPDATE_PID: Cell<u32> = const { Cell::new(0) };
 }
 
@@ -40,31 +42,54 @@ impl Drop for NativeScope {
     }
 }
 
+fn record_delegated_launch(stream: u64, kind: LaunchKind) {
+    if matches!(kind, LaunchKind::Replay)
+        && matches!(ACL_SUBMISSION.get(), Some((outer, _)) if outer == stream)
+    {
+        ACL_SUBMISSION.set(Some((stream, kind)));
+    }
+}
+
 /// An ACL implementation may delegate to a legacy hook with the outer ticket still active.
-pub(crate) fn submit_legacy_launch(stream: u64, submit: impl FnOnce() -> u64) -> u64 {
+pub(crate) fn submit_legacy_launch(
+    stream: u64,
+    kind: LaunchKind,
+    submit: impl FnOnce() -> u64,
+) -> u64 {
     let active = ACL_LAUNCH_PID.with(Cell::get);
     if active != 0 && active == std::process::id() {
-        return submit();
+        let result = submit();
+        if result == RT_ERROR_NONE {
+            record_delegated_launch(stream, kind);
+        }
+        return result;
     }
     let ticket =
         crate::npu_limiter().wait_for_stream_token(|| crate::ownership::stream_identity(stream));
     let result = submit();
-    ticket.complete(result == RT_ERROR_NONE);
+    ticket.complete_as(result == RT_ERROR_NONE, kind);
     result
 }
 
 pub(crate) fn submit_acl_launch(
     stream: u64,
+    kind: LaunchKind,
     should_admit: impl FnOnce() -> bool,
     submit: impl FnOnce() -> i32,
 ) -> i32 {
     let scope = NativeScope::enter(&ACL_LAUNCH_PID);
-    let ticket = (scope.outermost && should_admit()).then(|| {
-        crate::npu_limiter().wait_for_stream_token(|| crate::ownership::stream_identity(stream))
+    let admission = (scope.outermost && should_admit()).then(|| {
+        let ticket = crate::npu_limiter()
+            .wait_for_stream_token(|| crate::ownership::stream_identity(stream));
+        let previous = ACL_SUBMISSION.replace(Some((stream, kind)));
+        (ticket, previous)
     });
     let result = submit();
-    if let Some(ticket) = ticket {
-        ticket.complete(result == 0);
+    if let Some((ticket, previous)) = admission {
+        let (_, submitted) = ACL_SUBMISSION.replace(previous).unwrap_or((stream, kind));
+        ticket.complete_as(result == 0, submitted);
+    } else if !scope.outermost && result == 0 {
+        record_delegated_launch(stream, kind);
     }
     result
 }
@@ -149,6 +174,7 @@ pub unsafe extern "C" fn aclrtLaunchKernelWithHostArgs(
     let real = real();
     submit_acl_launch(
         stream as u64,
+        LaunchKind::Kernel,
         || should_admit_host_args(stream as u64),
         || unsafe {
             real(

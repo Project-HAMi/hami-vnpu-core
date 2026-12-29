@@ -186,7 +186,7 @@ fn client(tokens: u64, active: bool) -> SchedulerClient {
                     HashMap::new()
                 },
                 streams: if active {
-                    vec![DispatchStream { stream: StreamIdentity::new(6, 0), submitted: AtomicBool::new(false) }]
+                    vec![DispatchStream { stream: StreamIdentity::new(6, 0), submitted: AtomicBool::new(false), replay: AtomicBool::new(false) }]
                 } else {
                     Vec::new()
                 },
@@ -888,6 +888,187 @@ fn missing_event_query_reserves_events_until_completion_can_be_known() {
     close_batch(&c);
     wait_until(|| c.inner.shmem.reported_count.load(Ordering::Acquire) == 1);
     assert_eq!(c.inner.shmem.reports[0].batch_id.load(Ordering::Acquire), 44);
+    assert_no_device_wait();
+}
+
+#[test]
+fn graph_multistream_waits_without_injecting_a_replay_tail() {
+    let c = client(3, false);
+    crate::CLIENT.set(c.clone()).unwrap();
+    assert!(crate::NATIVE_OVERRIDE.set(|_, _| Some(0)).is_ok());
+    assert_eq!(crate::actual_hook::rtModelExecute(0, 6, 0), 0);
+    submit(&c, 7);
+    submit(&c, 6);
+    assert_eq!(remaining(&c), 0);
+    crate::externed_api::hold_stream(6);
+    crate::externed_api::hold_stream(7);
+    crate::externed_api::complete_event(11);
+    clear_calls();
+    close_batch(&c);
+    wait_until(|| {
+        let trace = calls();
+        trace.iter().any(|x| matches!(x, Call::Record(event, 7) if trace.contains(&Call::Query(*event))))
+    });
+    assert!(!calls().iter().any(|x| matches!(x, Call::Record(_, 6))));
+    assert_eq!(c.inner.shmem.reported_count.load(Ordering::Acquire), 0);
+    crate::externed_api::complete_stream(7);
+    wait_until(|| calls().contains(&Call::StreamQuery(6)));
+    assert_eq!(c.inner.shmem.reported_count.load(Ordering::Acquire), 0);
+    crate::externed_api::complete_stream(6);
+    wait_until(|| c.inner.shmem.reported_count.load(Ordering::Acquire) == 1);
+    assert_eq!(c.inner.shmem.admitted_tokens[0].load(Ordering::Acquire), 3);
+    assert_eq!(c.inner.shmem.reports[0].duration_us.load(Ordering::Acquire), 0);
+    assert_no_device_wait();
+}
+
+#[test]
+fn host_args_inherits_only_successful_replays_on_its_own_stream() {
+    let c = client(4, false);
+    crate::CLIENT.set(c.clone()).unwrap();
+    assert!(crate::NATIVE_OVERRIDE.set(|name, args| match name {
+        "rtModelExecute" if args[1] == 8 => Some(17),
+        "rtModelExecute" | "aclmdlRIExecuteAsync" => Some(0),
+        _ => None,
+    }).is_ok());
+    for (outer, inner, expected) in [(6, 6, 0), (7, 9, 0), (8, 8, 17)] {
+        let result = crate::host_args::submit_acl_launch(outer, LaunchKind::Kernel, || true, || {
+            assert_eq!(crate::actual_hook::rtModelExecute(1, inner, 0), expected);
+            0
+        });
+        assert_eq!(result, 0);
+    }
+    let result = crate::host_args::submit_acl_launch(10, LaunchKind::Kernel, || true, || {
+        unsafe { crate::actual_hook::aclmdlRIExecuteAsync(1 as _, 10 as _) }
+    });
+    assert_eq!(result, 0);
+    assert_eq!(remaining(&c), 0);
+    clear_calls();
+    close_batch(&c);
+    wait_until(|| c.inner.shmem.reported_count.load(Ordering::Acquire) == 1);
+    let trace = calls();
+    for stream in [6, 10] {
+        assert!(trace.contains(&Call::StreamQuery(stream)));
+        assert!(!trace.iter().any(|x| matches!(x, Call::Record(_, s) if *s == stream)));
+    }
+    for stream in [7, 8] {
+        assert!(trace.iter().any(|x| matches!(x, Call::Record(_, s) if *s == stream)));
+    }
+    assert_eq!(c.inner.shmem.admitted_tokens[0].load(Ordering::Acquire), 4);
+    assert_no_device_wait();
+}
+
+#[test]
+fn waiting_for_replay_does_not_requery_completed_events() {
+    let c = client(MAX_MEASURED_STREAMS as u64, false);
+    c.wait_for_token(42).complete_as(true, LaunchKind::Replay);
+    for stream in 1..MAX_MEASURED_STREAMS as u64 { submit(&c, stream); }
+    crate::externed_api::hold_stream(42);
+    crate::externed_api::complete_event(11);
+    close_batch(&c);
+    wait_until(|| calls().iter().filter(|x| matches!(x, Call::StreamQuery(42))).count() >= 3);
+    assert_eq!(c.inner.shmem.reported_count.load(Ordering::Acquire), 0);
+    crate::externed_api::complete_stream(42);
+    wait_until(|| c.inner.shmem.reported_count.load(Ordering::Acquire) == 1);
+    assert_eq!(calls().iter().filter(|x| matches!(x, Call::Query(_))).count(), MAX_MEASURED_STREAMS);
+    assert_no_device_wait();
+}
+
+#[test]
+fn delegated_acl_replay_waits_for_both_graph_streams_and_charges_once() {
+    let c = client(2, false);
+    crate::CLIENT.set(c.clone()).unwrap();
+    assert!(crate::NATIVE_OVERRIDE.set(|name, args| match name {
+        "aclmdlRIExecuteAsync" => Some(crate::actual_hook::rtModelExecute(args[0], args[1], 0)),
+        "rtModelExecute" => Some(0),
+        _ => None,
+    }).is_ok());
+    for stream in [6, 7] {
+        assert_eq!(unsafe { crate::actual_hook::aclmdlRIExecuteAsync(1 as _, stream as _) }, 0);
+    }
+    assert_eq!(remaining(&c), 0);
+    assert_eq!(calls().iter().filter(|x| matches!(x, Call::Native("rtModelExecute", _, _))).count(), 2);
+    clear_calls();
+    crate::externed_api::hold_stream(6);
+    crate::externed_api::complete_event(11);
+    close_batch(&c);
+    wait_until(|| calls().contains(&Call::StreamQuery(6)));
+    assert_eq!(c.inner.shmem.reported_count.load(Ordering::Acquire), 0);
+    crate::externed_api::complete_stream(6);
+    wait_until(|| c.inner.shmem.reported_count.load(Ordering::Acquire) == 1);
+    assert!(calls().contains(&Call::StreamQuery(7)));
+    assert!(!calls().iter().any(|x| matches!(x, Call::Record(_, _))));
+    assert_eq!(c.inner.shmem.admitted_tokens[0].load(Ordering::Acquire), 2);
+    assert_eq!(c.inner.shmem.reports[0].duration_us.load(Ordering::Acquire), 0);
+    assert_no_device_wait();
+}
+
+#[test]
+fn failed_replay_query_drops_only_the_current_sample() {
+    let c = client(2, false);
+    let context = timing(&c);
+    submit(&c, 7);
+    c.wait_for_token(6).complete_as(true, LaunchKind::Replay);
+    crate::externed_api::FAIL_STREAM_QUERY.store(true, Ordering::Release);
+    close_batch(&c);
+    wait_until(|| calls().contains(&Call::StreamQuery(6)));
+    wait_until(|| matches!(context.lock.read().unwrap().measurement, Measurement::Available));
+    assert_eq!(c.inner.shmem.reported_count.load(Ordering::Acquire), 0);
+    crate::externed_api::FAIL_STREAM_QUERY.store(false, Ordering::Release);
+    start_batch(&c, 43, 1);
+    c.wait_for_token(6).complete_as(true, LaunchKind::Replay);
+    clear_calls();
+    close_batch(&c);
+    wait_until(|| c.inner.shmem.reported_count.load(Ordering::Acquire) == 1);
+    assert!(calls().iter().any(|x| matches!(x, Call::Record(_, 6))));
+    assert!(!calls().contains(&Call::StreamQuery(6)));
+    assert_eq!(c.inner.shmem.reports[0].duration_us.load(Ordering::Acquire), 2500);
+    assert_no_device_wait();
+}
+
+#[test]
+fn pending_replay_stops_querying_a_retired_stream() {
+    let c = client(2, false);
+    let context = timing(&c);
+    submit(&c, 7);
+    c.wait_for_token(6).complete_as(true, LaunchKind::Replay);
+    crate::externed_api::hold_stream(6);
+    close_batch(&c);
+    wait_until(|| calls().contains(&Call::StreamQuery(6)));
+    {
+        let _paused = c.pause_measurement();
+        c.retire_stream(StreamIdentity::new(6, 0));
+        clear_calls();
+    }
+    wait_until(|| matches!(context.lock.read().unwrap().measurement, Measurement::Available));
+    assert!(!calls().contains(&Call::StreamQuery(6)));
+    assert_eq!(c.inner.shmem.reported_count.load(Ordering::Acquire), 0);
+    assert_no_device_wait();
+}
+
+#[test]
+fn pending_replay_cannot_block_or_report_into_a_new_batch() {
+    let c = client(2, false);
+    let context = timing(&c);
+    submit(&c, 7);
+    c.wait_for_token(6).complete_as(true, LaunchKind::Replay);
+    crate::externed_api::hold_stream(6);
+    close_batch(&c);
+    wait_until(|| calls().contains(&Call::StreamQuery(6)));
+    let (rx, thread) = waiting_thread(c.clone(), 8);
+    {
+        let _paused = c.pause_measurement();
+        start_batch(&c, 43, 1);
+        rx.recv_timeout(Duration::from_secs(2)).unwrap();
+        thread.join().unwrap();
+        clear_calls();
+    }
+    wait_until(|| matches!(context.lock.read().unwrap().measurement, Measurement::Available));
+    assert!(!calls().contains(&Call::StreamQuery(6)));
+    assert_eq!(c.inner.shmem.reported_count.load(Ordering::Acquire), 0);
+    close_batch(&c);
+    wait_until(|| c.inner.shmem.reported_count.load(Ordering::Acquire) == 1);
+    assert_eq!(c.inner.shmem.reports[0].batch_id.load(Ordering::Acquire), 43);
+    assert_eq!(c.inner.shmem.admitted_tokens[0].load(Ordering::Acquire), 1);
     assert_no_device_wait();
 }
 

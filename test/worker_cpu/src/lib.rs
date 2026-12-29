@@ -19,6 +19,7 @@ pub mod shmem { include!(concat!(env!("OUT_DIR"), "/shared.rs")); }
 
 #[derive(Clone, Debug, PartialEq)]
 pub enum Call { EventCreate(u64), Record(u64,u64),
+    StreamQuery(u64),
     StreamSync(u64), DeviceSync, Query(u64), Elapsed(u64,u64), Capture(u64), Native(&'static str, Vec<u64>,u64) }
 pub static CALLS: std::sync::Mutex<Vec<Call>> = std::sync::Mutex::new(Vec::new());
 pub fn trace(call: Call) { CALLS.lock().unwrap().push(call); }
@@ -164,6 +165,14 @@ pub mod externed_api {
         }
         let stream = EVENT_STREAMS.lock().unwrap().get(&event).copied().expect("query before event record");
         Ok(!event_pending(event, stream))
+    }
+    pub static FAIL_STREAM_QUERY: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+    pub unsafe fn query_stream_status(stream: u64) -> Result<bool, i32> {
+        check_resource(stream);
+        assert!(!UPDATING_STREAMS.lock().unwrap().contains(&stream));
+        trace(Call::StreamQuery(stream));
+        if FAIL_STREAM_QUERY.load(Ordering::Relaxed) { return Err(17); }
+        Ok(!PENDING_STREAMS.lock().unwrap().contains(&stream))
     }
     pub unsafe fn rtStreamSynchronize(stream: u64) -> i32 { check_resource(stream); trace(Call::StreamSync(stream)); 0 }
     pub unsafe fn rtDeviceSynchronize() -> i32 { trace(Call::DeviceSync); 0 }

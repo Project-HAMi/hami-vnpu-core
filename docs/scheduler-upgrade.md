@@ -18,7 +18,7 @@ Time-sliced admission rounds have a five-second upper bound and completion-repor
 waits are capped at 500 ms. Losing progress after work starts releases the turn;
 idle, incomplete, untimed or delayed reports do not train execution-time estimates.
 The five-millisecond reporting-delay check measures each worker's entry into
-measurement, before the collector records the stream tail events. Device work
+measurement, before the collector checks stream completion. Device work
 after entry may exceed five milliseconds without losing the sample, but must still complete
 within the 500 ms report wait. Missing or stale entry timestamps reject the sample.
 Waiting managers refresh their own liveness without extending another owner's
@@ -26,11 +26,16 @@ heartbeat. Generation checks fence replaced managers and reused slots. Spatial
 managers maintain memory state without joining compute rotation. These deadlines
 do not preempt a kernel already submitted to the device.
 
-The collector waits for native submissions to return before recording a tail
-event on each participating stream. It polls those events without synchronizing
-the device or holding the launch queue. Single-stream batches can provide a
-device-clock interval or, for a single participant, an elapsed-only sample.
-Incomplete, multi-stream and invalid timing samples do not train the average.
+The collector waits for native submissions to return, then records and polls
+tail events without synchronizing the device or holding the launch queue.
+When a batch uses multiple asynchronous streams, the collector checks each
+Graph replay stream with `aclrtStreamQuery` to avoid inserting a tail event
+into the replay. Other streams keep their tail events. The query may include
+later work on the stream. If the SDK cannot confirm completion, the worker
+withholds the report and the manager's 500 ms deadline still applies.
+Single-stream batches can provide a device-clock interval or, for a single
+participant, an elapsed-only sample. Incomplete, multi-stream and invalid
+timing samples do not train the average.
 
 New clients wait for a live, published manager lease with matching memory and
 compute limits. Election and cleanup invalidate local readiness; a retained
@@ -81,8 +86,8 @@ Normal and overdraft tickets require a fresh local manager heartbeat. If a fresh
 lease is absent for five seconds after a waiting worker detects its loss, the
 process exits with status 78.
 Waiting for a live manager to receive its turn can take longer. A timing report
-waits for admitted native launches in that context to return before placing its
-tail event. The manager still has a bounded report deadline. An incompatible
+waits for admitted native launches in that context to return before checking
+stream completion. The manager still has a bounded report deadline. An incompatible
 registry or local configuration also exits with status 78.
 
 1. Back up the workload configuration and installed artifacts. With KServe, pause
@@ -122,8 +127,11 @@ DCMI 查询在全新进程中执行，由独立 subreaper 超时终止并回收�
 五毫秒延迟判断只计算 worker 进入测量前的等待。进入测量后的设备执行即使超过五毫秒，
 仍可在 500 毫秒报告期限内提交有效样本。缺失或过期的测量入口时间戳会使样本失效。
 
-采集线程等原生提交返回，再给各参与 stream 记录结束事件并轮询，不同步整个设备或
-阻塞提交队列。单 stream 批次可上报设备时钟区间，单参与者也可只上报耗时。
+采集线程等原生提交返回，再记录并轮询结束事件，不同步整个设备或阻塞提交队列。
+同一批次有多条异步流时，采集线程用 `aclrtStreamQuery` 检查每条 Graph 回放流，
+避免在回放流上插入结束事件。其他流保留结束事件。查询可能覆盖流上后续提交的任务。
+若 SDK 无法确认完成，worker 不上报该批次，manager 仍最多等待 500 毫秒。
+单流批次可上报设备时钟区间，单参与者也可只上报耗时。
 不完整、多 stream 或无效的计时样本不更新均值。
 
 新 client 会等待已发布且存活的 manager 租约，并核对显存和计算额度。
@@ -159,7 +167,7 @@ Manager 用全局偏移 4 和 2844 的原填充区发布每个调度槽位的标
 普通与透支准入均要求本地 manager 心跳有效。等待者发现租约失效，且持续五秒未恢复时，
 进程以 78 退出。manager 仍存活时，
 等待全局轮转可以超过十秒。同一 context 中已准入的 native launch 返回前，worker
-不会插入批次结束事件。manager 等待报告仍有上限。注册表或本地配置不兼容也会以
+不会检查批次的流完成状态。manager 等待报告仍有上限。注册表或本地配置不兼容也会以
 78 退出。
 
 按上述步骤备份配置、暂停同卡全部服务、确认映射退出，再安装成对产物并归档旧共享状态。
