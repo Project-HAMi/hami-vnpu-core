@@ -194,6 +194,7 @@ fn client(tokens: u64, active: bool) -> SchedulerClient {
             }),
             retired: AtomicBool::new(false),
             start_event: AtomicU64::new(11),
+            sync_tail_for_timing: AtomicBool::new(false),
             tail_events: Mutex::new(Vec::new()),
         }))])),
         collector: OnceLock::new(),
@@ -918,6 +919,7 @@ fn graph_multistream_waits_without_injecting_a_replay_tail() {
     wait_until(|| c.inner.shmem.reported_count.load(Ordering::Acquire) == 1);
     assert_eq!(c.inner.shmem.admitted_tokens[0].load(Ordering::Acquire), 3);
     assert_eq!(c.inner.shmem.reports[0].duration_us.load(Ordering::Acquire), 0);
+    assert!(calls().iter().all(|x| !matches!(x, Call::EventSync(..) | Call::Elapsed(..))));
     assert_no_device_wait();
 }
 
@@ -1195,6 +1197,141 @@ fn unresolved_idle_overdraft_launch_suppresses_replacement_batch_timing() {
     assert_eq!(report.duration_us.load(Ordering::Acquire), 0);
     assert!(!calls().contains(&Call::Record(11, 6)));
     assert_no_device_wait();
+}
+
+#[test]
+fn completed_events_recover_device_time_and_reuse_the_tail_in_one_context() {
+    use crate::externed_api::{UNSYNCED_ELAPSED_ERROR, complete_stream, hold_stream, set_context};
+    let c = client(1, false);
+    UNSYNCED_ELAPSED_ERROR.store(107006, Ordering::Release);
+    for batch in [42, 43] {
+        if batch != 42 {
+            start_batch(&c, batch, 1);
+        }
+        clear_calls();
+        submit(&c, 6);
+        if batch == 42 {
+            hold_stream(6);
+        }
+        close_batch(&c);
+        if batch == 42 {
+            wait_until(|| calls().contains(&Call::Query(11)));
+            assert!(!calls().iter().any(|x| matches!(x, Call::EventSync(..))));
+            complete_stream(6);
+        }
+        let shared = c.inner.shmem;
+        wait_until(|| shared.reported_count.load(Ordering::Acquire) == 1);
+        let slot = &shared.reports[0];
+        assert_eq!(slot.duration_us.load(Ordering::Acquire), 2500);
+        assert_eq!(
+            slot.cpu_start_us.load(Ordering::Acquire),
+            shmem::REPORT_DEVICE_CLOCK | 4000
+        );
+        assert_eq!(slot.batch_id.load(Ordering::Acquire), batch);
+        assert_eq!(shared.admitted_tokens[0].load(Ordering::Acquire), 1);
+        let trace = calls();
+        let syncs: Vec<_> = trace
+            .iter()
+            .filter(|x| matches!(x, Call::EventSync(..)))
+            .collect();
+        assert_eq!(syncs, [&Call::EventSync(100, 1)]);
+        assert_eq!(
+            trace
+                .iter()
+                .filter(|x| matches!(x, Call::Elapsed(..)))
+                .count(),
+            if batch == 42 { 2 } else { 1 }
+        );
+        assert_no_device_wait();
+    }
+    UNSYNCED_ELAPSED_ERROR.store(0, Ordering::Release);
+    set_context(101);
+    start_batch(&c, 44, 1);
+    clear_calls();
+    submit(&c, 7);
+    close_batch(&c);
+    wait_until(|| c.inner.shmem.reported_count.load(Ordering::Acquire) == 1);
+    assert_eq!(
+        c.inner.shmem.reports[c.context_timing(101).my_slot_idx]
+            .duration_us
+            .load(Ordering::Acquire),
+        2500
+    );
+    assert!(!calls().iter().any(|x| matches!(x, Call::EventSync(..))));
+    assert_no_device_wait();
+}
+
+#[test]
+fn persistent_invalid_timestamp_retries_once_and_leaves_the_report_untimed() {
+    use crate::externed_api::{SYNCED_ELAPSED_ERROR, UNSYNCED_ELAPSED_ERROR};
+    let c = client(1, false);
+    UNSYNCED_ELAPSED_ERROR.store(107006, Ordering::Release);
+    SYNCED_ELAPSED_ERROR.store(107006, Ordering::Release);
+    submit(&c, 6);
+    close_batch(&c);
+    let shared = c.inner.shmem;
+    wait_until(|| shared.reported_count.load(Ordering::Acquire) == 1);
+    assert_eq!(shared.reports[0].duration_us.load(Ordering::Acquire), 0);
+    assert_eq!(shared.reports[0].cpu_start_us.load(Ordering::Acquire), 0);
+    assert_eq!(
+        calls()
+            .iter()
+            .filter(|x| matches!(x, Call::EventSync(..)))
+            .count(),
+        1
+    );
+    assert_eq!(
+        calls()
+            .iter()
+            .filter(|x| matches!(x, Call::Elapsed(..)))
+            .count(),
+        2
+    );
+    assert_no_device_wait();
+}
+
+#[test]
+fn timestamp_recovery_failure_leaves_the_sample_untimed_and_allows_progress() {
+    use crate::externed_api::{EVENT_SYNC_ERROR, UNSYNCED_ELAPSED_ERROR};
+    let c = client(1, false);
+    for (batch, elapsed_error, sync_error, expected_syncs) in [
+        (42, 107006, libc::ENOSYS, 1),
+        (43, 107006, 207000, 1),
+        (44, 107006, 107019, 1),
+        (45, 17, 0, 0),
+        (46, 0, 0, 0),
+    ] {
+        if batch != 42 {
+            start_batch(&c, batch, 1);
+        }
+        UNSYNCED_ELAPSED_ERROR.store(elapsed_error, Ordering::Release);
+        EVENT_SYNC_ERROR.store(sync_error, Ordering::Release);
+        clear_calls();
+        submit(&c, 6);
+        close_batch(&c);
+        let shared = c.inner.shmem;
+        wait_until(|| shared.reported_count.load(Ordering::Acquire) == 1);
+        assert_eq!(shared.reports[0].batch_id.load(Ordering::Acquire), batch);
+        assert_eq!(
+            shared.reports[0].duration_us.load(Ordering::Acquire),
+            if elapsed_error == 0 { 2500 } else { 0 }
+        );
+        assert_eq!(
+            calls()
+                .iter()
+                .filter(|x| matches!(x, Call::EventSync(..)))
+                .count(),
+            expected_syncs
+        );
+        assert_eq!(
+            calls()
+                .iter()
+                .filter(|x| matches!(x, Call::Elapsed(..)))
+                .count(),
+            1
+        );
+        assert_no_device_wait();
+    }
 }
 
 #[test]
