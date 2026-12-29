@@ -321,6 +321,7 @@ pub enum AclCharge {
 enum Reservation {
     Pending(u64),
     Published { partial: bool },
+    Cancelled,
 }
 
 /// The caller may lend a pending reservation to one matching virtual allocation.
@@ -333,7 +334,15 @@ pub struct HbmTransaction<'a> {
     reservation: Reservation,
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum AllocationOrigin {
+    Direct,
+    NestedAcl,
+    NestedRuntime,
+}
+
 pub enum SettlementError {
+    Native(u64),
     OverQuota,
     ReleaseFailed,
 }
@@ -347,32 +356,34 @@ impl HbmTransaction<'_> {
             && matches!(self.reservation, Reservation::Pending(_))
     }
 
-    pub fn partial(&self) -> bool {
-        match self.reservation {
-            Reservation::Pending(bytes) => bytes < self.requested,
-            Reservation::Published { partial } => partial,
-        }
-    }
-
-    pub fn published_partial(&self) -> bool {
-        matches!(self.reservation, Reservation::Published { partial: true })
-    }
-
-    pub fn cancel(self) {
-        if let Reservation::Pending(bytes) = self.reservation {
-            self.client
-                .post_alloc_hbm_kind(0, bytes, RT_ERROR_MEMORY_ALLOCATION, self.kind);
-        }
-    }
-
-    /// Publish before querying the SDK. A fully reserved delegate can defer
-    /// its final charge until ACL returns the handle.
-    pub fn settle<F: FnOnce() -> u64>(
+    /// A failed delegate returns the pending reservation for retry. A failed
+    /// owner refunds it. Publication transfers the charge to the live record.
+    pub fn finish<F: FnOnce(&SchedulerClient) -> u64>(
         &mut self,
-        handle: u64,
-        prepare: impl FnOnce() -> Option<(AclCharge, F)>,
+        origin: AllocationOrigin,
+        native: Result<u64, u64>,
+        prepare: impl FnOnce(u64) -> (AclCharge, F),
     ) -> Result<(), SettlementError> {
+        let handle = match native {
+            Ok(handle) => handle,
+            Err(rc) => {
+                match self.reservation {
+                    Reservation::Pending(bytes) if origin == AllocationOrigin::Direct => {
+                        self.client.post_alloc_hbm_kind(0, bytes, rc, self.kind);
+                        self.reservation = Reservation::Cancelled;
+                    }
+                    Reservation::Published { partial: true }
+                        if rc == RT_ERROR_MEMORY_ALLOCATION =>
+                    {
+                        return Err(SettlementError::OverQuota);
+                    }
+                    _ => {}
+                }
+                return Err(SettlementError::Native(rc));
+            }
+        };
         let booked = match self.reservation {
+            Reservation::Cancelled => return Err(SettlementError::OverQuota),
             Reservation::Pending(bytes) => {
                 self.client
                     .post_alloc_hbm_kind(handle, bytes, RT_ERROR_NONE, self.kind);
@@ -389,19 +400,18 @@ impl HbmTransaction<'_> {
             Reservation::Published { partial: true } => return Ok(()),
             Reservation::Published { partial: false } => self.requested,
         };
-        let Some((charge, release)) = prepare() else {
+        if self.kind == AllocationKind::Physical
+            || (origin == AllocationOrigin::NestedRuntime && booked == self.requested)
+        {
             return Ok(());
-        };
+        }
+        let (charge, release) = prepare(handle);
         if matches!(charge, AclCharge::Bytes(n) if n == booked)
             || self.client.adjust_acl_hbm(handle, charge)
         {
             return Ok(());
         }
-        let Some(ticket) = self.client.claim_hbm_free(handle, self.kind) else {
-            return Err(SettlementError::ReleaseFailed);
-        };
-        let result = release();
-        ticket.finish(result);
+        let result = release(self.client);
         Err(if result == RT_ERROR_NONE {
             SettlementError::OverQuota
         } else {
