@@ -199,6 +199,7 @@ struct PendingMeasurement {
     retry_query_at: Option<Instant>,
 }
 
+#[derive(Clone, Copy)]
 pub enum LaunchKind {
     Kernel,
     Replay,
@@ -1521,6 +1522,7 @@ impl SchedulerClient {
             }
         }
 
+        pending.events.clear();
         while let Some(&stream) = pending.replay_streams.last() {
             if !pending.can_report || !self.is_measuring(pending.batch) {
                 break;

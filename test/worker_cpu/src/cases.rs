@@ -922,6 +922,58 @@ fn graph_multistream_waits_without_injecting_a_replay_tail() {
 }
 
 #[test]
+fn host_args_inherits_only_successful_replays_on_its_own_stream() {
+    let c = client(4, false);
+    crate::CLIENT.set(c.clone()).unwrap();
+    assert!(crate::NATIVE_OVERRIDE.set(|name, args| match name {
+        "rtModelExecute" if args[1] == 8 => Some(17),
+        "rtModelExecute" | "aclmdlRIExecuteAsync" => Some(0),
+        _ => None,
+    }).is_ok());
+    for (outer, inner, expected) in [(6, 6, 0), (7, 9, 0), (8, 8, 17)] {
+        let result = crate::host_args::submit_acl_launch(outer, LaunchKind::Kernel, || true, || {
+            assert_eq!(crate::actual_hook::rtModelExecute(1, inner, 0), expected);
+            0
+        });
+        assert_eq!(result, 0);
+    }
+    let result = crate::host_args::submit_acl_launch(10, LaunchKind::Kernel, || true, || {
+        unsafe { crate::actual_hook::aclmdlRIExecuteAsync(1 as _, 10 as _) }
+    });
+    assert_eq!(result, 0);
+    assert_eq!(remaining(&c), 0);
+    clear_calls();
+    close_batch(&c);
+    wait_until(|| c.inner.shmem.reported_count.load(Ordering::Acquire) == 1);
+    let trace = calls();
+    for stream in [6, 10] {
+        assert!(trace.contains(&Call::StreamQuery(stream)));
+        assert!(!trace.iter().any(|x| matches!(x, Call::Record(_, s) if *s == stream)));
+    }
+    for stream in [7, 8] {
+        assert!(trace.iter().any(|x| matches!(x, Call::Record(_, s) if *s == stream)));
+    }
+    assert_eq!(c.inner.shmem.admitted_tokens[0].load(Ordering::Acquire), 4);
+    assert_no_device_wait();
+}
+
+#[test]
+fn waiting_for_replay_does_not_requery_completed_events() {
+    let c = client(MAX_MEASURED_STREAMS as u64, false);
+    c.wait_for_token(42).complete_as(true, LaunchKind::Replay);
+    for stream in 1..MAX_MEASURED_STREAMS as u64 { submit(&c, stream); }
+    crate::externed_api::hold_stream(42);
+    crate::externed_api::complete_event(11);
+    close_batch(&c);
+    wait_until(|| calls().iter().filter(|x| matches!(x, Call::StreamQuery(42))).count() >= 3);
+    assert_eq!(c.inner.shmem.reported_count.load(Ordering::Acquire), 0);
+    crate::externed_api::complete_stream(42);
+    wait_until(|| c.inner.shmem.reported_count.load(Ordering::Acquire) == 1);
+    assert_eq!(calls().iter().filter(|x| matches!(x, Call::Query(_))).count(), MAX_MEASURED_STREAMS);
+    assert_no_device_wait();
+}
+
+#[test]
 fn delegated_acl_replay_waits_for_both_graph_streams_and_charges_once() {
     let c = client(2, false);
     crate::CLIENT.set(c.clone()).unwrap();
