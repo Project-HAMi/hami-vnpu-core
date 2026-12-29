@@ -1,7 +1,7 @@
 #![allow(non_snake_case)]
 use std::ffi::c_void;
 
-use limiter::worker::AllocationKind;
+use limiter::worker::{AllocationKind, LaunchKind};
 
 #[unsafe(no_mangle)]
 pub extern "C" fn rtAicpuKernelLaunchExWithArgs(
@@ -13,7 +13,7 @@ pub extern "C" fn rtAicpuKernelLaunchExWithArgs(
     stm: u64,
     flags: u32,
 ) -> u64 {
-    crate::host_args::submit_legacy_launch(stm, || {
+    crate::host_args::submit_legacy_launch(stm, LaunchKind::Kernel, || {
         passthrough!(
             "rtAicpuKernelLaunchExWithArgs",
             (u32, u64, u32, u64, u64, u64, u32),
@@ -37,7 +37,7 @@ pub extern "C" fn rtAicpuKernelLaunchWithFlag(
     stm: u64,
     flags: u32,
 ) -> u64 {
-    crate::host_args::submit_legacy_launch(stm, || {
+    crate::host_args::submit_legacy_launch(stm, LaunchKind::Kernel, || {
         passthrough!(
             "rtAicpuKernelLaunchWithFlag",
             (u64, u32, u64, u64, u64, u32),
@@ -61,7 +61,7 @@ pub extern "C" fn rtKernelLaunchWithFlagV2(
     flags: u32,
     cfgInfo: u64,
 ) -> u64 {
-    crate::host_args::submit_legacy_launch(stm, || {
+    crate::host_args::submit_legacy_launch(stm, LaunchKind::Kernel, || {
         passthrough!(
             "rtKernelLaunchWithFlagV2",
             (u64, u32, u64, u64, u64, u32, u64),
@@ -86,7 +86,7 @@ pub extern "C" fn rtKernelLaunchWithHandleV2(
     stm: u64,
     cfgInfo: u64,
 ) -> u64 {
-    crate::host_args::submit_legacy_launch(stm, || {
+    crate::host_args::submit_legacy_launch(stm, LaunchKind::Kernel, || {
         passthrough!(
             "rtKernelLaunchWithHandleV2",
             (u64, u64, u32, u64, u64, u64, u64),
@@ -103,7 +103,7 @@ pub extern "C" fn rtKernelLaunchWithHandleV2(
 
 #[unsafe(no_mangle)]
 pub extern "C" fn rtModelExecute(mdl: u64, stm: u64, flag: u32) -> u64 {
-    crate::host_args::submit_legacy_launch(stm, || {
+    crate::host_args::submit_legacy_launch(stm, LaunchKind::Replay, || {
         passthrough!("rtModelExecute", (u64, u64, u32), mdl, stm, flag)
     })
 }
@@ -124,6 +124,7 @@ pub unsafe extern "C" fn aclmdlRIExecute(model: *mut c_void, timeout: i32) -> i3
 pub unsafe extern "C" fn aclmdlRIExecuteAsync(model: *mut c_void, stream: *mut c_void) -> i32 {
     crate::host_args::submit_acl_launch(
         stream as u64,
+        LaunchKind::Replay,
         || true,
         || passthrough!("aclmdlRIExecuteAsync", (*mut c_void, *mut c_void) -> i32, -1; model, stream),
     )

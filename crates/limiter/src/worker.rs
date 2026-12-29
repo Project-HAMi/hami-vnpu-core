@@ -142,6 +142,7 @@ impl InnerLock {
 struct DispatchStream {
     stream: StreamIdentity,
     submitted: AtomicBool,
+    replay: AtomicBool,
 }
 
 #[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
@@ -192,13 +193,19 @@ enum Measurement {
 struct PendingMeasurement {
     batch: BatchId,
     events: Vec<u64>,
+    replay_streams: Vec<StreamIdentity>,
     timed_tail: Option<u64>,
     can_report: bool,
     retry_query_at: Option<Instant>,
 }
 
+pub enum LaunchKind {
+    Kernel,
+    Replay,
+}
+
 enum LaunchOutcome {
-    Submitted,
+    Submitted(LaunchKind),
     Failed,
     Canceled,
 }
@@ -230,9 +237,13 @@ impl LaunchTicket {
         self
     }
 
-    pub fn complete(mut self, success: bool) {
+    pub fn complete(self, success: bool) {
+        self.complete_as(success, LaunchKind::Kernel);
+    }
+
+    pub fn complete_as(mut self, success: bool, kind: LaunchKind) {
         self.finish(if success {
-            LaunchOutcome::Submitted
+            LaunchOutcome::Submitted(kind)
         } else {
             LaunchOutcome::Failed
         });
@@ -270,9 +281,13 @@ impl LaunchTicket {
                         shared.tokens_remaining.cancel(batch.number);
                     }
                 }
-                (LaunchOutcome::Submitted, Some(stream)) => lock.streams[stream]
-                    .submitted
-                    .store(true, Ordering::Relaxed),
+                (LaunchOutcome::Submitted(kind), Some(stream)) => {
+                    let target = &lock.streams[stream];
+                    target.submitted.store(true, Ordering::Relaxed);
+                    if matches!(kind, LaunchKind::Replay) {
+                        target.replay.store(true, Ordering::Relaxed);
+                    }
+                }
                 _ => lock.uncertain.store(true, Ordering::Relaxed),
             }
             lock.in_flight.fetch_sub(1, Ordering::AcqRel);
@@ -1165,6 +1180,7 @@ impl SchedulerClient {
                         lock.streams.push(DispatchStream {
                             stream: user_stream,
                             submitted: AtomicBool::new(false),
+                            replay: AtomicBool::new(false),
                         });
                     }
                     lock.outstanding_by_stream.entry(user_stream).or_default();
@@ -1343,11 +1359,15 @@ impl SchedulerClient {
                     lock.measurement = Measurement::Pending(pending);
                     return false;
                 }
-                Measurement::Pending(pending) => pending,
+                Measurement::Pending(mut pending) => {
+                    pending.can_report &= current && !lock.uncertain.load(Ordering::Acquire);
+                    pending
+                }
                 Measurement::Started(started, _) if started != batch || state == STATE_IDLE => {
                     PendingMeasurement {
                         batch: started,
                         events: vec![timing.start_event.load(Ordering::Relaxed)],
+                        replay_streams: Vec::new(),
                         timed_tail: None,
                         can_report: false,
                         retry_query_at: None,
@@ -1365,7 +1385,7 @@ impl SchedulerClient {
                         lock.streams
                             .iter()
                             .filter(|stream| stream.submitted.load(Ordering::Relaxed))
-                            .map(|stream| stream.stream)
+                            .map(|s| (s.stream, s.replay.load(Ordering::Relaxed)))
                             .collect()
                     };
                     self.inner.shmem.measurement_started_us[timing.my_slot_idx]
@@ -1387,13 +1407,14 @@ impl SchedulerClient {
         }
     }
 
+    /// Poll mixed-batch replay streams without injecting collector events into the graph.
     fn close_measurement(
         &self,
         context: u64,
         timing: &ContextTiming,
         batch: BatchId,
         start: Option<StreamIdentity>,
-        streams: Vec<StreamIdentity>,
+        streams: Vec<(StreamIdentity, bool)>,
     ) -> bool {
         if context == 0 || check_rts!(unsafe { rtCtxSetCurrent(context) }) != 0 {
             timing.lock.write().unwrap().measurement = Measurement::Unavailable;
@@ -1401,6 +1422,7 @@ impl SchedulerClient {
         }
         let mut pending = PendingMeasurement {
             batch,
+            replay_streams: Vec::new(),
             events: start
                 .map(|_| timing.start_event.load(Ordering::Relaxed))
                 .into_iter()
@@ -1411,10 +1433,16 @@ impl SchedulerClient {
         };
         if !streams.is_empty() && self.is_measuring(batch) {
             let mut tails = timing.tail_events.lock().unwrap();
-            let asynchronous = streams
+            let mut asynchronous = streams
                 .iter()
-                .filter(|&&s| s != StreamIdentity::SYNCHRONOUS);
-            let recorded = asynchronous.enumerate().all(|(index, &stream)| {
+                .filter(|(s, _)| *s != StreamIdentity::SYNCHRONOUS);
+            let multiple = asynchronous.clone().nth(1).is_some();
+            let mut index = 0;
+            let recorded = asynchronous.all(|&(stream, replay)| {
+                if multiple && replay {
+                    pending.replay_streams.push(stream);
+                    return true;
+                }
                 if index == tails.len() {
                     let mut event = 0;
                     if check_rts!(unsafe { create_measurement_event(&mut event) }) != 0
@@ -1425,6 +1453,7 @@ impl SchedulerClient {
                     tails.push(event);
                 }
                 let tail = tails[index];
+                index += 1;
                 if !self.record_measurement_event(tail, stream) {
                     return false;
                 }
@@ -1440,22 +1469,30 @@ impl SchedulerClient {
     }
 
     fn record_measurement_event(&self, event: u64, requested: StreamIdentity) -> bool {
+        self.inspect_measurement_stream(requested, |stream| {
+            check_rts!(unsafe { rtEventRecord(event, stream) }) == 0
+        }) == Some(true)
+    }
+
+    fn inspect_measurement_stream<T>(
+        &self,
+        requested: StreamIdentity,
+        inspect: impl FnOnce(u64) -> T,
+    ) -> Option<T> {
         let stream = if requested.handle == 0 {
-            let Some(default) = (unsafe { current_default_stream() }) else {
-                return false;
-            };
-            default
+            unsafe { current_default_stream() }?
         } else {
             requested.handle
         };
         let updates = self.inner.graph_updates.read().unwrap();
         let mut status = 0;
         let mut model = 0;
-        !updates.contains_key(&requested)
-            && (stream == requested.handle || !updates.keys().any(|update| update.handle == stream))
+        (!updates.contains_key(&requested)
+            && (stream == requested.handle
+                || !updates.keys().any(|update| update.handle == stream))
             && check_rts!(unsafe { rtStreamGetCaptureInfo(stream, &mut status, &mut model) }) == 0
-            && status == 0
-            && check_rts!(unsafe { rtEventRecord(event, stream) }) == 0
+            && status == 0)
+            .then(|| inspect(stream))
     }
 
     fn is_measuring(&self, batch: BatchId) -> bool {
@@ -1484,6 +1521,24 @@ impl SchedulerClient {
             }
         }
 
+        while let Some(&stream) = pending.replay_streams.last() {
+            if !pending.can_report || !self.is_measuring(pending.batch) {
+                break;
+            }
+            match self.inspect_measurement_stream(stream, |s| unsafe { query_stream_status(s) }) {
+                Some(Ok(true)) => {
+                    pending.replay_streams.pop();
+                }
+                Some(Ok(false)) => {
+                    timing.lock.write().unwrap().measurement = Measurement::Pending(pending);
+                    return true;
+                }
+                _ => {
+                    pending.can_report = false;
+                    break;
+                }
+            }
+        }
         let interval = if pending.can_report && self.is_measuring(pending.batch) {
             let measured = pending
                 .timed_tail

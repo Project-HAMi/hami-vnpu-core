@@ -172,6 +172,25 @@ int main(int argc, char **argv) {
     // A graph replay outside HostArgs still consumes its own token.
     uint64_t (*replay)(uint64_t, uint64_t, unsigned) = dlsym(RTLD_DEFAULT, "rtModelExecute");
     before = atomic_load(tokens); assert(!replay(0, 0x5678, 0)); assert(atomic_load(tokens) == before - 1);
+    assert(!select_device(1));
+    int (*queries)(void) = dlsym(acl, "fake_stream_queries");
+    assert(queries && !queries());
+    assert(!legacy(0, 0, 0, 0, 0, 0x8765, 0));
+    graph_mode(1, 0);
+    assert(!acl_replay((void *)0x5432, (void *)0x5678));
+    assert(atomic_load(tokens_one) == ((UINT64_C(1) << 21) | 9998));
+    _Atomic uint32_t *state_one = (_Atomic uint32_t *)(shm_one + 24);
+    _Atomic uint32_t *reported_one = (_Atomic uint32_t *)(shm_one + 52);
+    atomic_store(state_one, 2);
+    for (int i = 0; i < 2000 && !atomic_load(reported_one); ++i) usleep(1000);
+    assert(atomic_load(reported_one) == 1 && queries() == 2);
+    atomic_store(state_one, 0);
+    atomic_store((_Atomic uint64_t *)(shm_one + 32), 2);
+    atomic_store(tokens_one, (UINT64_C(2) << 21) | 10000);
+    atomic_store((_Atomic uint32_t *)(shm_one + 48), 0);
+    atomic_store(reported_one, 0);
+    atomic_store(state_one, 1);
+
     // Default and unrecorded streams use the native current card/context.
     // Delegated legacy launches must not charge either card a second time.
     for (int device = 1; device >= 0; --device) {

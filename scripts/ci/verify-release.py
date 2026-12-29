@@ -32,7 +32,7 @@ SPATIAL_APIS = ACL_SPATIAL_HOOKS | {
 OPTIONAL_RUNTIME_APIS = {"rtStreamCreateWithConfig"}
 OPTIONAL_TIMING_APIS = {
     "aclrtCreateEventExWithFlag", "aclrtQueryEventStatus", "aclrtCtxGetCurrentDefaultStream",
-    "aclrtEventGetTimestamp",
+    "aclrtEventGetTimestamp", "aclrtStreamGetFlags", "aclrtStreamQuery",
 }
 MACHINES = {"x86_64": "Advanced Micro Devices X86-64", "aarch64": "AArch64"}
 

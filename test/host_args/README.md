@@ -24,6 +24,8 @@ slot so the real supervisor cannot replace the fixture's controlled token state.
   calls consume one token for the outer operation; errors restore that scope.
 - Synchronous and asynchronous replays preserve native errors and consume one
   token even when CANN delegates to `rtModelExecute`.
+- A mixed batch waits for the replay stream to change from pending (1) to
+  complete (0) before publishing its report.
 - A finite synchronous timeout includes admission time. Expired waits skip
   dispatch and leave the token balance unchanged.
 - Four concurrent callers and a fork inside the provider do not share an
