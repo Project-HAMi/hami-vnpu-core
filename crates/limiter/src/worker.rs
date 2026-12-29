@@ -318,6 +318,98 @@ pub enum AclCharge {
     DeviceChunks(u64),
 }
 
+enum Reservation {
+    Pending(u64),
+    Published { partial: bool },
+}
+
+/// The caller may lend a pending reservation to one matching virtual allocation.
+/// After publication the live record owns the charge even if the caller fails.
+#[must_use]
+pub struct HbmTransaction<'a> {
+    client: &'a SchedulerClient,
+    requested: u64,
+    kind: AllocationKind,
+    reservation: Reservation,
+}
+
+pub enum SettlementError {
+    OverQuota,
+    ReleaseFailed,
+}
+
+impl HbmTransaction<'_> {
+    pub fn can_lend(&self, client: &SchedulerClient, size: u64, kind: AllocationKind) -> bool {
+        kind == AllocationKind::Virtual
+            && self.kind == kind
+            && std::ptr::eq(self.client, client)
+            && self.requested == size
+            && matches!(self.reservation, Reservation::Pending(_))
+    }
+
+    pub fn partial(&self) -> bool {
+        match self.reservation {
+            Reservation::Pending(bytes) => bytes < self.requested,
+            Reservation::Published { partial } => partial,
+        }
+    }
+
+    pub fn published_partial(&self) -> bool {
+        matches!(self.reservation, Reservation::Published { partial: true })
+    }
+
+    pub fn cancel(self) {
+        if let Reservation::Pending(bytes) = self.reservation {
+            self.client
+                .post_alloc_hbm_kind(0, bytes, RT_ERROR_MEMORY_ALLOCATION, self.kind);
+        }
+    }
+
+    /// Publish before querying the SDK. A fully reserved delegate can defer
+    /// its final charge until ACL returns the handle.
+    pub fn settle<F: FnOnce() -> u64>(
+        &mut self,
+        handle: u64,
+        prepare: impl FnOnce() -> Option<(AclCharge, F)>,
+    ) -> Result<(), SettlementError> {
+        let booked = match self.reservation {
+            Reservation::Pending(bytes) => {
+                self.client
+                    .post_alloc_hbm_kind(handle, bytes, RT_ERROR_NONE, self.kind);
+                self.reservation = Reservation::Published {
+                    partial: bytes < self.requested,
+                };
+                bytes
+            }
+            Reservation::Published { .. } if !self.client.owns_hbm_handle(handle) => {
+                self.client
+                    .post_alloc_hbm_kind(handle, 0, RT_ERROR_NONE, self.kind);
+                0
+            }
+            Reservation::Published { partial: true } => return Ok(()),
+            Reservation::Published { partial: false } => self.requested,
+        };
+        let Some((charge, release)) = prepare() else {
+            return Ok(());
+        };
+        if matches!(charge, AclCharge::Bytes(n) if n == booked)
+            || self.client.adjust_acl_hbm(handle, charge)
+        {
+            return Ok(());
+        }
+        let Some(ticket) = self.client.claim_hbm_free(handle, self.kind) else {
+            return Err(SettlementError::ReleaseFailed);
+        };
+        let result = release();
+        ticket.finish(result);
+        Err(if result == RT_ERROR_NONE {
+            SettlementError::OverQuota
+        } else {
+            SettlementError::ReleaseFailed
+        })
+    }
+}
+
 #[derive(Default)]
 struct DeviceMappings {
     refs: HashMap<u64, u32>,
@@ -1606,6 +1698,22 @@ impl SchedulerClient {
 
 // Limit HBM
 impl SchedulerClient {
+    pub fn begin_hbm(&self, size: u64, kind: AllocationKind) -> Option<HbmTransaction<'_>> {
+        let bytes = if self.check_memory_quota(size) == RT_ERROR_NONE {
+            size
+        } else if kind == AllocationKind::Virtual {
+            self.reserve_shared_hbm(size)?
+        } else {
+            return None;
+        };
+        Some(HbmTransaction {
+            client: self,
+            requested: size,
+            kind,
+            reservation: Reservation::Pending(bytes),
+        })
+    }
+
     /// Publish an owned reservation, then conservatively check all process slots.
     pub fn check_memory_quota(&self, size: u64) -> u64 {
         if self.inner.is_stub {

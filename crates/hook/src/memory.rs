@@ -7,7 +7,9 @@ use std::sync::atomic::AtomicPtr;
 use limiter::externed_api::{
     RT_ERROR_MEMORY_ALLOCATION, RT_ERROR_NONE, rtGetDevice, rtGetDevicePhyIdByIndex,
 };
-use limiter::worker::{AclCharge, AllocationKind, SchedulerClient};
+use limiter::worker::{
+    AclCharge, AllocationKind, HbmTransaction, SchedulerClient, SettlementError,
+};
 
 const MAX_NATIVE_DEPTH: usize = 32;
 
@@ -71,23 +73,12 @@ fn runtime_charge(pointer: u64, size: u64) -> AclCharge {
     }
 }
 
-/// One same-card runtime allocation may use the enclosing ACL reservation.
-#[derive(Clone, Copy)]
-struct AclReservation {
-    client: &'static SchedulerClient,
-    requested: u64,
-    reserved: u64,
-    /// A partially covered delegate must settle its charge even if ACL fails or returns a different pointer.
-    partial_allocator: Option<AclAllocator>,
-}
-
 #[derive(Clone, Copy)]
 struct State {
     pid: u32,
     initializing: bool,
     depth: usize,
     outputs: [u64; MAX_NATIVE_DEPTH],
-    acl_reservation: Option<AclReservation>,
 }
 
 impl State {
@@ -97,12 +88,14 @@ impl State {
             initializing: false,
             depth: 0,
             outputs: [0; MAX_NATIVE_DEPTH],
-            acl_reservation: None,
         }
     }
 }
 
-thread_local! { static STATE: Cell<State> = const { Cell::new(State::new(0)) }; }
+thread_local! {
+    static STATE: Cell<State> = const { Cell::new(State::new(0)) };
+    static ACL_TRANSACTION: Cell<Option<(HbmTransaction<'static>, AclAllocator)>> = const { Cell::new(None) };
+}
 
 fn state() -> State {
     let pid = std::process::id();
@@ -111,6 +104,7 @@ fn state() -> State {
         if state.pid != pid {
             // A fork inside a native callback must not inherit a quota bypass.
             // The normal per-device/spatial process checks still run below.
+            ACL_TRANSACTION.set(None);
             state = State::new(pid);
             cell.set(state);
         }
@@ -221,32 +215,25 @@ pub(crate) fn allocate_physical(
     )
 }
 
-/// A successful delegate owns the reservation even if ACL later returns an error.
-fn invoke_reserved(
-    mut caller: State,
-    output: u64,
-    reservation: Option<AclReservation>,
-    borrowed: bool,
-    native: impl FnOnce() -> u64,
-) -> (u64, bool) {
-    if reservation.is_none() && caller.acl_reservation.is_none() {
-        return (invoke(output, native), false);
+impl Allocator {
+    fn settlement(self, pointer: u64, size: u64) -> Option<(AclCharge, impl FnOnce() -> u64)> {
+        let charge = match self {
+            Self::Acl(acl) => (acl.charge)(pointer, size, acl.padded),
+            Self::Runtime(_) => runtime_charge(pointer, size),
+            Self::Physical => return None,
+        };
+        let release = move || {
+            let Some((_call, _)) = LifetimeCall::free(AllocationKind::Virtual, pointer) else {
+                return RT_ERROR_MEMORY_ALLOCATION;
+            };
+            match self {
+                Self::Acl(acl) => (acl.free)(pointer as *mut c_void) as u64,
+                Self::Runtime(free) => free(pointer),
+                Self::Physical => unreachable!(),
+            }
+        };
+        Some((charge, release))
     }
-    STATE.set(State {
-        acl_reservation: reservation,
-        ..caller
-    });
-    let result = invoke(output, native);
-    let after = state();
-    if after.pid != caller.pid {
-        return (result, false);
-    }
-    let transferred = reservation.is_some() && after.acl_reservation.is_none();
-    if borrowed && (result == RT_ERROR_NONE || transferred) {
-        caller.acl_reservation = None;
-    }
-    STATE.set(caller);
-    (result, transferred)
 }
 
 /// Output slots can differ when ACL copies the device pointer from a temporary.
@@ -273,89 +260,74 @@ fn allocate(
     if !client.is_hbm_limited() {
         return invoke(output, native);
     }
-    let (kind, acl) = match allocator {
-        Allocator::Acl(acl) => (AllocationKind::Virtual, Some(acl)),
-        Allocator::Runtime(_) => (AllocationKind::Virtual, None),
-        Allocator::Physical => (AllocationKind::Physical, None),
+    let kind = match allocator {
+        Allocator::Physical => AllocationKind::Physical,
+        _ => AllocationKind::Virtual,
     };
-    let borrowed = current.acl_reservation.filter(|r| {
-        kind == AllocationKind::Virtual && std::ptr::eq(r.client, client) && r.requested == size
-    });
-    let reserved = if let Some(r) = borrowed {
-        r.reserved
-    } else if client.check_memory_quota(size) == RT_ERROR_NONE {
-        size
-    } else {
-        if kind == AllocationKind::Physical {
-            return RT_ERROR_MEMORY_ALLOCATION;
+    let mut parent = ACL_TRANSACTION.take();
+    let (mut transaction, lender) = match parent.take_if(|(tx, _)| tx.can_lend(client, size, kind))
+    {
+        Some((tx, acl)) => (tx, Some(acl)),
+        None => {
+            let Some(tx) = client.begin_hbm(size, kind) else {
+                ACL_TRANSACTION.set(parent);
+                return RT_ERROR_MEMORY_ALLOCATION;
+            };
+            (tx, None)
         }
-        let Some(bytes) = client.reserve_shared_hbm(size) else {
-            return RT_ERROR_MEMORY_ALLOCATION;
-        };
-        bytes
     };
-    let partial = reserved < size;
-    let reservation = acl.map(|allocator| AclReservation {
-        client,
-        requested: size,
-        reserved,
-        partial_allocator: partial.then_some(allocator),
-    });
-    let (result, transferred) =
-        invoke_reserved(current, output, reservation, borrowed.is_some(), native);
+    let result = if let Allocator::Acl(acl) = allocator {
+        ACL_TRANSACTION.set(Some((transaction, acl)));
+        let result = invoke(output, native);
+        let Some((returned, _)) = ACL_TRANSACTION.take() else {
+            return result;
+        };
+        transaction = returned;
+        result
+    } else {
+        invoke(output, native)
+    };
+    if current.pid != STATE.get().pid {
+        return result;
+    }
+    ACL_TRANSACTION.set(parent);
     if result != RT_ERROR_NONE {
-        if partial && transferred && result == RT_ERROR_MEMORY_ALLOCATION {
+        if transaction.published_partial() && result == RT_ERROR_MEMORY_ALLOCATION {
             unsafe { std::ptr::write_unaligned(output as *mut u64, 0) };
         }
-        if borrowed.is_some() || transferred {
-            return result;
-        }
-        client.post_alloc_hbm_kind(0, reserved, result, kind);
-        return if legacy_malloc {
-            RT_ERROR_MEMORY_ALLOCATION
+        if let Some(acl) = lender {
+            ACL_TRANSACTION.set(Some((transaction, acl)));
         } else {
-            result
-        };
+            transaction.cancel();
+            if legacy_malloc {
+                return RT_ERROR_MEMORY_ALLOCATION;
+            }
+        }
+        return result;
     }
+
     let pointer = unsafe { std::ptr::read_unaligned(output as *const u64) };
-    let mut booked = reserved;
-    if !transferred || !client.owns_hbm_handle(pointer) {
-        if transferred {
-            booked = 0;
+    let partial = transaction.partial();
+    let settlement = transaction.settle(pointer, || match (allocator, lender) {
+        (Allocator::Runtime(_), Some(acl)) if partial => {
+            Allocator::Acl(acl).settlement(pointer, size)
         }
-        client.post_alloc_hbm_kind(pointer, booked, result, kind);
-    } else if partial {
-        return result;
+        (Allocator::Runtime(_), Some(_)) => None,
+        _ => allocator.settlement(pointer, size),
+    });
+    if let Some(acl) = lender {
+        ACL_TRANSACTION.set(Some((transaction, acl)));
     }
-    let allocator = match (allocator, borrowed) {
-        (Allocator::Runtime(_), Some(r)) => match r.partial_allocator {
-            Some(acl) => Allocator::Acl(acl),
-            None => return result,
-        },
-        _ => allocator,
-    };
-    let charge = match allocator {
-        Allocator::Acl(acl) => (acl.charge)(pointer, size, acl.padded),
-        Allocator::Runtime(_) => runtime_charge(pointer, size),
-        Allocator::Physical => return result,
-    };
-    if matches!(charge, AclCharge::Bytes(n) if n == booked)
-        || client.adjust_acl_hbm(pointer, charge)
-    {
-        return result;
-    }
-    let rc = match allocator {
-        Allocator::Acl(acl) => {
-            free_with_accounting(pointer, kind, || (acl.free)(pointer as *mut c_void) as u64)
+    match settlement {
+        Ok(()) => RT_ERROR_NONE,
+        Err(SettlementError::OverQuota) => {
+            unsafe { std::ptr::write_unaligned(output as *mut u64, 0) };
+            RT_ERROR_MEMORY_ALLOCATION
         }
-        Allocator::Runtime(free) => free(pointer),
-        Allocator::Physical => unreachable!(),
-    };
-    if rc != RT_ERROR_NONE {
-        crate::spatial::fatal("cannot release over-quota allocation");
+        Err(SettlementError::ReleaseFailed) => {
+            crate::spatial::fatal("cannot release over-quota allocation")
+        }
     }
-    unsafe { std::ptr::write_unaligned(output as *mut u64, 0) };
-    RT_ERROR_MEMORY_ALLOCATION
 }
 
 #[repr(C)]
@@ -511,6 +483,10 @@ thread_local! {
 struct LifetimeCall(u32);
 
 impl LifetimeCall {
+    fn free(kind: AllocationKind, handle: u64) -> Option<(Self, bool)> {
+        Self::enter((u8::from(kind == AllocationKind::Physical), handle))
+    }
+
     fn enter(key: (u8, u64)) -> Option<(Self, bool)> {
         LIFETIME_STATE.with(|cell| {
             let mut state = cell.get();
@@ -547,15 +523,7 @@ pub(crate) fn free_with_accounting(
     kind: AllocationKind,
     native: impl FnOnce() -> u64,
 ) -> u64 {
-    let key = (
-        if kind == AllocationKind::Virtual {
-            0
-        } else {
-            1
-        },
-        handle,
-    );
-    let Some((_call, alias)) = LifetimeCall::enter(key) else {
+    let Some((_call, alias)) = LifetimeCall::free(kind, handle) else {
         return RT_ERROR_MEMORY_ALLOCATION;
     };
     let ticket = if alias {
