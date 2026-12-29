@@ -64,6 +64,7 @@ int aclrtGetMemInfo(int kind, size_t *free, size_t *total) {
 
 static unsigned allocations;
 static unsigned releases;
+static void *last_acl_release;
 static uint32_t page_size;
 static uintptr_t next_address;
 static int next_alloc_error, next_free_error, physical_alias;
@@ -75,6 +76,8 @@ static void **scratch_output;
 unsigned fake_allocations(void) { return allocations; }
 void fake_address(uintptr_t addr) { next_address = addr; }
 unsigned fake_releases(void) { return releases; }
+void *fake_last_acl_release(void) { return last_acl_release; }
+void *fake_separate_output(void) { return &scratch_output; }
 void fake_page_size(uint32_t size) { page_size = size; }
 void fake_runtime_alias(int enabled) { runtime_alias = enabled; }
 unsigned fake_runtime_calls(enum fake_runtime_path path) { return runtime_calls[path]; }
@@ -196,7 +199,7 @@ int aclrtMallocForTaskScheduler(void **output, size_t size, int policy, void *co
 }
 
 int aclrtFree(void *address) {
-    (void)address;
+    last_acl_release = address;
     return release();
 }
 

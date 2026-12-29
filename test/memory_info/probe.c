@@ -39,6 +39,7 @@ extern int aclrtFreePhysical(void *);
 extern int aclrtMemRetainAllocationHandle(void *, void **);
 extern unsigned fake_allocations(void);
 extern unsigned fake_releases(void);
+extern void *fake_last_acl_release(void);
 extern void fake_address(uintptr_t);
 extern void fake_page_size(uint32_t);
 extern void fake_fail_alloc(int);
@@ -246,23 +247,31 @@ static void test_shared_pages(void) {
     expect_free(3968);
 }
 
-static void test_shared_delegation(void) {
+static void test_shared_delegation(void *acl) {
+    int (*cached)(void **, size_t, int) = acl ? dlsym(acl, "aclrtMallocCached") : aclrtMallocCached;
+    int (*release)(void *) = acl ? dlsym(acl, "aclrtFree") : aclrtFree;
+    unsigned (*released)(void) = acl ? dlsym(acl, "fake_releases") : fake_releases;
+    void *(*last)(void) = acl ? dlsym(acl, "fake_last_acl_release") : fake_last_acl_release;
+    assert(cached && release && released && last);
     void *other, *first;
     fake_page_size(2 * MIB);
     assert(aclrtMallocAlign32(&other, 4094 * MIB, 0) == 0);
     fake_page_size(4096);
     fake_address(8192 * MIB);
     assert(aclrtMallocAlign32(&first, MIB, 2) == 0);
+    if (acl) fake_page_size(2 * MIB);
+    unsigned before = released();
     void *tail = first;
     fake_address(8194 * MIB);
-    assert(aclrtMallocCached(&tail, 4096, 2) == 207001 && !tail);
-    assert(fake_releases() == 1);
+    assert(cached(&tail, 4096, 2) == 207001 && !tail);
+    assert(released() == before + 1 && last() == (void *)(8194 * MIB));
+    if (acl) assert(fake_releases() == 0);
     fake_address(8193 * MIB);
-    assert(aclrtMallocCached(&tail, 4096, 2) == 0 && tail);
+    assert(cached(&tail, 4096, 2) == 0 && tail);
     assert(aclrtFree(other) == 0);
     assert(aclrtFree(first) == 0);
     expect_free(3966);
-    assert(aclrtFree(tail) == 0);
+    assert(release(tail) == 0);
     expect_free(3968);
 }
 
@@ -306,18 +315,37 @@ static void test_acl_delegation(int (*allocate)(void **, size_t, int), int (*rel
     expect_free(3968);
 }
 
-static void test_acl_rollback(void *acl) {
+static void test_acl_rollback(void *acl, int fail) {
     int (*cached)(void **, size_t, int) = dlsym(acl, "aclrtMallocCached");
     void (*scratch_output)(void **) = dlsym(acl, "fake_scratch_output");
-    assert(cached && scratch_output);
+    if (fail) {
+        void (*set_page)(uint32_t) = dlsym(acl, "fake_page_size");
+        void (*fail_free)(int) = dlsym(acl, "fake_fail_free");
+        assert(cached && set_page && fail_free);
+        set_page(2 * MIB);
+        fail_free(123);
+        void *ptr = NULL;
+        cached(&ptr, 4096 * MIB, 0);
+        abort();
+    }
+    unsigned (*releases)(void) = dlsym(acl, "fake_releases");
+    void *(*last_release)(void) = dlsym(acl, "fake_last_acl_release");
+    void *(*separate_output)(void) = dlsym(acl, "fake_separate_output");
+    assert(cached && scratch_output && releases && last_release && separate_output);
     void *scratch = NULL, *outer = NULL;
     scratch_output(&scratch);
     assert(cached(&outer, 2304 * MIB, 0) == 207001);
     scratch_output(NULL);
-    assert(scratch && !outer);
+    assert(scratch && !outer && scratch != separate_output());
+    assert(releases() == 1 && last_release() == separate_output());
+    assert(fake_allocations() == 1 && fake_releases() == 0);
+    assert(fake_runtime_calls(FAKE_RT_MEM_ALLOC) == 1);
+    assert(fake_runtime_calls(FAKE_RT_FREE) == 0);
     expect_free(1664);
     int (*release)(void *) = dlsym(acl, "aclrtFree");
     assert(release && release(scratch) == 0);
+    assert(releases() == 2 && last_release() == scratch);
+    assert(fake_releases() == 0);
     expect_free(3968);
 }
 
@@ -326,8 +354,8 @@ static void test_acl_handle(const char *order) {
     if (linked_first) expect_free(3968);
     void *acl = dlopen("libascendcl.so", RTLD_NOW | RTLD_LOCAL);
     assert(acl);
-    if (!strcmp(order, "rollback-first")) {
-        test_acl_rollback(acl);
+    if (!strcmp(order, "rollback-first") || !strcmp(order, "rollback-fail")) {
+        test_acl_rollback(acl, !strcmp(order, "rollback-fail"));
         assert(dlclose(acl) == 0);
         return;
     }
@@ -372,6 +400,9 @@ static void test_acl_handle(const char *order) {
     expect_free(3838);
     assert(release(ptr) == 0);
     expect_free(3968);
+
+    set_page(4096);
+    test_shared_delegation(acl);
     assert(dlclose(acl) == 0);
 }
 
@@ -467,7 +498,7 @@ int main(int argc, char **argv) {
         } else if (!strcmp(allocations, "shared-pages")) {
             test_shared_pages();
         } else if (!strcmp(allocations, "shared-delegation")) {
-            test_shared_delegation();
+            test_shared_delegation(NULL);
         } else if (!strcmp(allocations, "shared-span") || !strcmp(allocations, "shared-gap")) {
             test_shared_span(!strcmp(allocations, "shared-gap"));
         } else if (!strcmp(allocations, "no-padding")) {
