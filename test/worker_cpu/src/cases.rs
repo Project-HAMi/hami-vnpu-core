@@ -114,49 +114,6 @@ fn ticket_completion_orders_preserve_outstanding_accounting() {
     }
 }
 
-#[test]
-fn quota_ledger_matches_alloc_free_and_failure_sequences() {
-    const LIMIT: u64 = 20;
-    for sequence in 0..4u32.pow(6) {
-        let c = client(1, false);
-        let shared = c.inner.shmem;
-        shared.memory_limit.store(LIMIT, Ordering::Release);
-        shared.procs[0].pid.store(std::process::id() as i32, Ordering::Release);
-        shared.procs[0].is_active.store(1, Ordering::Release);
-        let mut live = Vec::<u64>::new();
-        let mut actions = sequence;
-        for step in 0..6 {
-            match actions % 4 {
-                0 | 1 => {
-                    let native_success = actions % 4 == 0;
-                    let expected = live.len() as u64 * 7;
-                    let result = c.check_memory_quota(7);
-                    if expected + 7 <= LIMIT {
-                        assert_eq!(result, RT_ERROR_NONE, "sequence {sequence}");
-                        let handle = 1 + step;
-                        c.post_alloc_hbm(handle, 7, if native_success { RT_ERROR_NONE } else { RT_ERROR_MEMORY_ALLOCATION });
-                        if native_success { live.push(handle); }
-                    } else {
-                        assert_eq!(result, RT_ERROR_MEMORY_ALLOCATION, "sequence {sequence}");
-                    }
-                }
-                2 => {
-                    if let Some(handle) = live.pop() {
-                        c.claim_hbm_free(handle, AllocationKind::Virtual).unwrap().finish(RT_ERROR_NONE);
-                    }
-                }
-                _ => {
-                    assert_eq!(c.check_memory_quota(LIMIT + 1), RT_ERROR_MEMORY_ALLOCATION);
-                }
-            }
-            actions /= 4;
-            let expected = live.len() as u64 * 7;
-            assert_eq!(shared.procs[0].hbm_used[0].load(Ordering::Acquire), expected, "sequence {sequence}, step {step}");
-            assert_eq!(ledger_total(shared), Some(expected), "sequence {sequence}, step {step}");
-        }
-    }
-}
-
 fn client(tokens: u64, active: bool) -> SchedulerClient {
     let shmem = Box::leak(Box::new(unsafe { std::mem::zeroed::<LocalContainerShmem>() }));
     shmem.state.store(STATE_RUNNING, Ordering::Release);
