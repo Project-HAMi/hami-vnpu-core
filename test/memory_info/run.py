@@ -63,7 +63,9 @@ def main():
             count += 1
             if fatal_used is not None:
                 used = probe_hbm_used(work)
-                if run.returncode != 78 or "cannot release over-quota allocation" not in run.stderr or used != fatal_used:
+                if (run.returncode != 78 or "cannot release over-quota allocation" not in run.stderr
+                        or "fake aclrtFree address=0x200000000 count=1 rc=123\n" not in run.stderr
+                        or used != fatal_used):
                     failures.append((name, run.returncode, run.stderr, used))
                     return
             elif run.returncode:
@@ -119,7 +121,7 @@ def main():
         for order in ("linked-first", "handle-first", "rollback-first"):
             case("acl-" + order, 1, 0, 0, settings={"FAKE_ACL_HANDLE": order, "FAKE_USED_MB": "0"})
         case("acl-rollback-fail", 1, 0, 0,
-             settings={"FAKE_ACL_HANDLE": "rollback-fail", "FAKE_USED_MB": "0"},
+             settings={"FAKE_ACL_HANDLE": "rollback-fail", "FAKE_USED_MB": "0", "FAKE_FREE_MARKER": "1"},
              fatal_used=4096 * mib)
         if remaining:
             parser.error("unknown cases: " + ", ".join(sorted(remaining)))

@@ -261,13 +261,16 @@ static void test_shared_delegation(void *acl) {
     assert(aclrtMallocAlign32(&first, MIB, 2) == 0);
     if (acl) fake_page_size(2 * MIB);
     unsigned before = released();
+    unsigned allocs = fake_runtime_calls(FAKE_RT_MEM_ALLOC);
     void *tail = first;
     fake_address(8194 * MIB);
     assert(cached(&tail, 4096, 2) == 207001 && !tail);
+    assert(fake_runtime_calls(FAKE_RT_MEM_ALLOC) == allocs + 1);
     assert(released() == before + 1 && last() == (void *)(8194 * MIB));
     if (acl) assert(fake_releases() == 0);
     fake_address(8193 * MIB);
     assert(cached(&tail, 4096, 2) == 0 && tail);
+    assert(fake_runtime_calls(FAKE_RT_MEM_ALLOC) == allocs + 2);
     assert(aclrtFree(other) == 0);
     assert(aclrtFree(first) == 0);
     expect_free(3966);
@@ -324,6 +327,7 @@ static void test_acl_rollback(void *acl, int fail) {
         assert(cached && set_page && fail_free);
         set_page(2 * MIB);
         fail_free(123);
+        fake_address(8192 * MIB);
         void *ptr = NULL;
         cached(&ptr, 4096 * MIB, 0);
         abort();

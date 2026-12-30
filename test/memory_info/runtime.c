@@ -200,7 +200,10 @@ int aclrtMallocForTaskScheduler(void **output, size_t size, int policy, void *co
 
 int aclrtFree(void *address) {
     last_acl_release = address;
-    return release();
+    int result = release();
+    if (getenv("FAKE_FREE_MARKER"))
+        fprintf(stderr, "fake aclrtFree address=%p count=%u rc=%d\n", address, releases, result);
+    return result;
 }
 
 uint64_t rtFree(uint64_t address) {
