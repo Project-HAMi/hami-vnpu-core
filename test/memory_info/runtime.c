@@ -183,6 +183,7 @@ int aclrtMallocCached(void **output, size_t size, int policy) {
     if (result) return result;
     if (scratch_output) {
         *scratch_output = tmp;
+        if (getenv("FAKE_OUTER_FAILURE")) return 37;
         *output = &scratch_output;
     } else {
         *output = tmp;

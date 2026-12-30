@@ -287,8 +287,17 @@ static void test_delegated_scratch(int deny) {
     assert(rtFree(direct) == 0);
 
     fake_scratch_output(&scratch);
-    assert(aclrtMallocCached(&outer, 3 * MIB, 0) == 0);
-    assert(scratch && outer && scratch != outer);
+    int rc = aclrtMallocCached(&outer, 3 * MIB, 0);
+    assert(fake_runtime_calls(FAKE_RT_MEM_ALLOC) == 2);
+    if (getenv("FAKE_OUTER_FAILURE")) {
+        assert(rc == 37 && scratch && !outer);
+        expect_free(3964);
+        fake_scratch_output(NULL);
+        assert(rtFree(scratch) == 0);
+        expect_free(3968);
+        return;
+    }
+    assert(rc == 0 && scratch && outer && scratch != outer);
     if (!deny) expect_free(3960);
     assert(aclrtFree(outer) == 0);
     if (!deny) {
@@ -303,11 +312,13 @@ static void test_delegated_scratch(int deny) {
     fake_address(16384 * MIB);
     assert(aclrtMallocCached(&outer, 3 * MIB, 0) == 0);
     assert(scratch2 && outer && scratch2 != outer);
+    assert(fake_runtime_calls(FAKE_RT_MEM_ALLOC) == 3);
     assert(aclrtFree(outer) == 0);
     fake_scratch_output(NULL);
     void *large = NULL;
     fake_address(32768 * MIB);
     assert(rtMemAlloc(&large, 4090 * MIB, 0, 0, NULL) == 207001 && !large);
+    assert(fake_runtime_calls(FAKE_RT_MEM_ALLOC) == 3);
     assert(rtFree(scratch) == 0);
     assert(rtFree(scratch2) == 0);
     expect_free(3968);
@@ -318,8 +329,22 @@ static void test_delegated_padding_boundary(void) {
     fake_page_size(4096);
     fake_address(8194 * MIB - 4096);
     assert(aclrtMallocCached(&outer, 4096, 0) == 0);
+    assert(fake_runtime_calls(FAKE_RT_MEM_ALLOC) == 1);
     expect_free(3964);
     assert(aclrtFree(outer) == 0);
+    expect_free(3968);
+
+    void *other = NULL;
+    fake_page_size(2 * MIB);
+    assert(aclrtMallocAlign32(&other, 4094 * MIB, 0) == 0);
+    fake_page_size(4096);
+    fake_address(8194 * MIB - 4096);
+    unsigned before = fake_releases();
+    assert(aclrtMallocCached(&outer, 4096, 0) == 207001 && !outer);
+    assert(fake_runtime_calls(FAKE_RT_MEM_ALLOC) == 2);
+    assert(fake_releases() == before + 1);
+    assert(fake_last_acl_release() == (void *)(8194 * MIB - 4096));
+    assert(aclrtFree(other) == 0);
     expect_free(3968);
 }
 

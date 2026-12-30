@@ -63,8 +63,9 @@ def main():
             count += 1
             if fatal_used is not None:
                 used = probe_hbm_used(work)
+                releases = [line for line in run.stderr.splitlines() if line.startswith("fake aclrtFree ")]
                 if (run.returncode != 78 or "cannot release over-quota allocation" not in run.stderr
-                        or "fake aclrtFree address=0x200000000 count=1 rc=123\n" not in run.stderr
+                        or releases != ["fake aclrtFree address=0x200000000 count=1 rc=123"]
                         or used != fatal_used):
                     failures.append((name, run.returncode, run.stderr, used))
                     return
@@ -119,6 +120,8 @@ def main():
         for mode in ("pages", "shared-pages", "shared-delegation", "shared-span", "shared-gap", "no-padding",
                      "delegated-scratch", "delegated-scratch-quota", "delegated-padding-boundary"):
             case("acl-" + mode, 1, 0, 0, settings={"FAKE_TEST_ALLOCATIONS": mode, "FAKE_USED_MB": "0"})
+        case("acl-delegated-outer-failure", 1, 0, 0,
+             settings={"FAKE_TEST_ALLOCATIONS": "delegated-scratch", "FAKE_OUTER_FAILURE": "1", "FAKE_USED_MB": "0"})
         for order in ("linked-first", "handle-first", "rollback-first"):
             case("acl-" + order, 1, 0, 0, settings={"FAKE_ACL_HANDLE": order, "FAKE_USED_MB": "0"})
         case("acl-rollback-fail", 1, 0, 0,
