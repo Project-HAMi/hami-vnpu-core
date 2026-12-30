@@ -1262,6 +1262,31 @@ fn completed_events_recover_device_time_and_reuse_the_tail_in_one_context() {
 }
 
 #[test]
+fn cached_timing_sync_timeout_falls_back_and_clears_cache() {
+    use crate::externed_api::{EVENT_SYNC_ERROR, UNSYNCED_ELAPSED_ERROR};
+    let c = client(1, false);
+    for (batch, read_error, sync_error, expected_syncs, expected_reads) in [
+        (42, 107006, 0, 1, 2),
+        (43, 0, 107019, 1, 1),
+        (44, 0, 0, 0, 1),
+    ] {
+        if batch != 42 { start_batch(&c, batch, 1); }
+        UNSYNCED_ELAPSED_ERROR.store(read_error, Ordering::Release);
+        EVENT_SYNC_ERROR.store(sync_error, Ordering::Release);
+        clear_calls();
+        submit(&c, 6);
+        close_batch(&c);
+        let shared = c.inner.shmem;
+        wait_until(|| shared.reported_count.load(Ordering::Acquire) == 1);
+        assert_eq!(shared.reports[0].duration_us.load(Ordering::Acquire), 2500, "batch {batch}");
+        let trace = calls();
+        assert_eq!(trace.iter().filter(|x| matches!(x, Call::EventSync(..))).count(), expected_syncs);
+        assert_eq!(trace.iter().filter(|x| matches!(x, Call::Elapsed(..))).count(), expected_reads);
+        assert_no_device_wait();
+    }
+}
+
+#[test]
 fn persistent_invalid_timestamp_retries_once_and_leaves_the_report_untimed() {
     use crate::externed_api::{SYNCED_ELAPSED_ERROR, UNSYNCED_ELAPSED_ERROR};
     let c = client(1, false);
