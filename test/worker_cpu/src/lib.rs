@@ -20,7 +20,7 @@ pub mod shmem { include!(concat!(env!("OUT_DIR"), "/shared.rs")); }
 #[derive(Clone, Debug, PartialEq)]
 pub enum Call { EventCreate(u64), Record(u64,u64),
     StreamQuery(u64),
-    StreamSync(u64), DeviceSync, Query(u64), Elapsed(u64,u64), Capture(u64), Native(&'static str, Vec<u64>,u64) }
+    StreamSync(u64), DeviceSync, Query(u64), EventSync(u64, i32), Elapsed(u64,u64), Capture(u64), Native(&'static str, Vec<u64>,u64) }
 pub static CALLS: std::sync::Mutex<Vec<Call>> = std::sync::Mutex::new(Vec::new());
 pub fn trace(call: Call) { CALLS.lock().unwrap().push(call); }
 pub fn calls() -> Vec<Call> { CALLS.lock().unwrap().clone() }
@@ -93,6 +93,10 @@ pub mod externed_api {
     static EVENT_TIMESTAMPS: LazyLock<Mutex<HashMap<u64, u64>>> = LazyLock::new(Mutex::default);
     static PENDING_STREAMS: LazyLock<Mutex<HashSet<u64>>> = LazyLock::new(Mutex::default);
     static COMPLETED_EVENTS: LazyLock<Mutex<HashSet<u64>>> = LazyLock::new(Mutex::default);
+    static SYNCED_EVENTS: LazyLock<Mutex<HashSet<u64>>> = LazyLock::new(Mutex::default);
+    pub static UNSYNCED_ELAPSED_ERROR: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+    pub static SYNCED_ELAPSED_ERROR: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+    pub static EVENT_SYNC_ERROR: std::sync::atomic::AtomicI32 = std::sync::atomic::AtomicI32::new(0);
     static UPDATING_STREAMS: LazyLock<Mutex<HashSet<u64>>> = LazyLock::new(Mutex::default);
     fn track_resource(handle: u64) { OWNERS.lock().unwrap().insert(handle, CONTEXT.get()); }
     fn check_resource(handle: u64) {
@@ -132,6 +136,7 @@ pub mod externed_api {
             assert!(!event_pending(event, *previous), "re-recorded an unfinished event");
         }
         COMPLETED_EVENTS.lock().unwrap().remove(&event);
+        SYNCED_EVENTS.lock().unwrap().remove(&event);
         events.insert(event, stream);
         0
     }
@@ -183,10 +188,27 @@ pub mod externed_api {
         check_resource(event);
         EVENT_TIMESTAMPS.lock().unwrap().get(&event).copied()
     }
+    pub unsafe fn sync_timing_event(event: u64, timeout_ms: i32) -> i32 {
+        check_resource(event);
+        trace(Call::EventSync(event, timeout_ms));
+        let stream = EVENT_STREAMS.lock().unwrap()[&event];
+        assert!(!event_pending(event, stream), "synchronized an unfinished event");
+        let rc = EVENT_SYNC_ERROR.load(Ordering::Acquire);
+        if rc == 0 {
+            SYNCED_EVENTS.lock().unwrap().insert(event);
+        }
+        rc
+    }
     pub unsafe fn rtEventElapsedTime(out: *mut f32, first: u64, last: u64) -> usize {
         check_resource(first);
         check_resource(last);
         trace(Call::Elapsed(first, last));
+        let rc = if SYNCED_EVENTS.lock().unwrap().contains(&last) {
+            SYNCED_ELAPSED_ERROR.load(Ordering::Acquire)
+        } else {
+            UNSYNCED_ELAPSED_ERROR.load(Ordering::Acquire)
+        };
+        if rc != 0 { return rc as usize; }
         let ms = f32::from_bits(ELAPSED_BITS.load(Ordering::Relaxed));
         let mut timestamps = EVENT_TIMESTAMPS.lock().unwrap();
         let start = *timestamps.entry(first).or_insert(4_000);

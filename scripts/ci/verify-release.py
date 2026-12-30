@@ -33,6 +33,7 @@ OPTIONAL_RUNTIME_APIS = {"rtStreamCreateWithConfig"}
 OPTIONAL_TIMING_APIS = {
     "aclrtCreateEventExWithFlag", "aclrtQueryEventStatus", "aclrtCtxGetCurrentDefaultStream",
     "aclrtEventGetTimestamp", "aclrtStreamGetFlags", "aclrtStreamQuery",
+    "aclrtSynchronizeEventWithTimeout",
 }
 MACHINES = {"x86_64": "Advanced Micro Devices X86-64", "aarch64": "AArch64"}
 

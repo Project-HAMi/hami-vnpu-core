@@ -20,6 +20,9 @@ pub mod externed_api {
     pub unsafe fn query_event_status(_: u64) -> Result<bool, i32> {
         Ok(true)
     }
+    pub unsafe fn sync_timing_event(_: u64, _: i32) -> i32 {
+        0
+    }
     pub unsafe fn query_stream_status(_: u64) -> Result<bool, i32> {
         Ok(true)
     }
