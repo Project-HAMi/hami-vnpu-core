@@ -786,6 +786,29 @@ mod memory_hooks {
         assert_balance(&c, 0);
     }
 
+    #[test]
+    fn acl_does_not_settle_a_replacement_at_the_delegates_address() {
+        let c = install(64);
+        let mut outer = std::ptr::null_mut();
+        let output = &raw mut outer;
+        let result = crate::memory::allocate_acl(output, 48, PADDED, || {
+            let mut inner = 0;
+            assert_eq!(mem_alloc(&mut inner, 48, 0), 0);
+            assert_eq!(crate::actual_hook::rtFree(inner), 0);
+            crate::NEXT_MEMORY.store(inner, Ordering::Release);
+            let mut replacement = 0;
+            assert_eq!(mem_alloc(&mut replacement, 64, 0), 0);
+            assert_eq!(replacement, inner);
+            unsafe { *output = replacement as *mut std::ffi::c_void };
+            0
+        });
+        assert_eq!(result, 0);
+        assert_balance(&c, 64);
+        assert_eq!(FREE_CALLS.load(Ordering::Acquire), 1);
+        assert_eq!(crate::actual_hook::rtFree(outer as u64), 0);
+        assert_balance(&c, 0);
+    }
+
     fn expect_padded_rollback(handle: u64) {
         let mut outer = std::ptr::null_mut();
         let output = &raw mut outer;
