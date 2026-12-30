@@ -715,7 +715,6 @@ struct ContextTiming {
     lock: RwLock<InnerLock>,
     retired: AtomicBool,
     start_event: AtomicU64,
-    sync_tail_for_timing: AtomicBool,
     tail_events: Mutex<Vec<u64>>,
 }
 
@@ -891,7 +890,6 @@ impl SchedulerClient {
                     lock: RwLock::new(InnerLock::default()),
                     retired: AtomicBool::new(false),
                     start_event: AtomicU64::new(0),
-                    sync_tail_for_timing: AtomicBool::new(false),
                     tail_events: Mutex::new(Vec::new()),
                 })
             })
@@ -1648,7 +1646,9 @@ impl SchedulerClient {
         let interval = if pending.can_report && self.is_measuring(pending.batch) {
             let measured = pending
                 .timed_tail
-                .and_then(|tail| Self::measured_interval(timing, tail))
+                .and_then(|tail| {
+                    Self::measured_interval(timing.start_event.load(Ordering::Relaxed), tail)
+                })
                 .filter(|(start, _)| {
                     *start != shmem::REPORT_ELAPSED_ONLY
                         || self.inner.shmem.active_workers.load(Ordering::Acquire) == 1
@@ -1682,9 +1682,8 @@ impl SchedulerClient {
         true
     }
 
-    fn measured_interval(timing: &ContextTiming, tail: u64) -> Option<(u64, u64)> {
-        let start = timing.start_event.load(Ordering::Relaxed);
-        let elapsed_us = Self::elapsed_time(timing, start, tail)?;
+    fn measured_interval(start: u64, tail: u64) -> Option<(u64, u64)> {
+        let elapsed_us = Self::elapsed_time(start, tail)?;
         if let Some(start_us) = unsafe { event_timestamp(start) }
             && let Some(end_us) = unsafe { event_timestamp(tail) }
             && end_us & shmem::REPORT_CLOCK_MASK == 0
@@ -1697,40 +1696,11 @@ impl SchedulerClient {
         Some((shmem::REPORT_ELAPSED_ONLY, elapsed_us))
     }
 
-    fn elapsed_time(timing: &ContextTiming, start: u64, tail: u64) -> Option<u64> {
-        const ACL_ERROR_RT_EVENT_TIMESTAMP_INVALID: usize = 107006;
-        const TIMEOUT_MS: i32 = 1;
-
-        // On 310P3, CANN can report both events complete before their timestamps
-        // are readable. Zero is not a valid timeout on this runtime.
-        let sync_first = timing.sync_tail_for_timing.load(Ordering::Relaxed);
-        if !sync_first {
-            let mut ms = 0.0;
-            match unsafe { rtEventElapsedTime(&mut ms, start, tail) } {
-                0 => return Self::elapsed_us(ms),
-                ACL_ERROR_RT_EVENT_TIMESTAMP_INVALID => {}
-                code => {
-                    warn!("[Limiter] rtEventElapsedTime failed: {code}");
-                    return None;
-                }
-            }
-        }
-        let rc = unsafe { sync_timing_event(tail, TIMEOUT_MS) };
-        if rc != 0 {
-            timing.sync_tail_for_timing.store(false, Ordering::Relaxed);
-            warn!("[Limiter] cannot synchronize completed timing event: {rc}");
-            return None;
-        }
+    fn elapsed_time(start: u64, tail: u64) -> Option<u64> {
         let mut ms = 0.0;
         if check_rts!(unsafe { rtEventElapsedTime(&mut ms, start, tail) }) != 0 {
             return None;
         }
-        let us = Self::elapsed_us(ms)?;
-        timing.sync_tail_for_timing.store(true, Ordering::Relaxed);
-        Some(us)
-    }
-
-    fn elapsed_us(ms: f32) -> Option<u64> {
         let us = f64::from(ms) * 1000.0;
         (us.is_finite() && us > 0.0 && us < u64::MAX as f64).then_some(us as u64)
     }

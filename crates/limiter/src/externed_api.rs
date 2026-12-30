@@ -82,20 +82,6 @@ pub unsafe fn query_event_status(event: u64) -> Result<bool, i32> {
 }
 
 /// # Safety
-/// The event must be complete and belong to the calling thread's current context.
-pub unsafe fn sync_timing_event(event: u64, timeout_ms: i32) -> i32 {
-    type Real = unsafe extern "C" fn(u64, i32) -> i32;
-    static REAL: AtomicPtr<libc::c_void> = AtomicPtr::new(std::ptr::null_mut());
-    let Some(address) =
-        crate::dynamic::resolve_sdk_symbol(&REAL, c"aclrtSynchronizeEventWithTimeout")
-    else {
-        return libc::ENOSYS;
-    };
-    let real: Real = unsafe { std::mem::transmute(address) };
-    unsafe { real(event, timeout_ms) }
-}
-
-/// # Safety
 /// The stream must be live and belong to the calling thread's current context.
 pub unsafe fn query_stream_status(stream: u64) -> Result<bool, i32> {
     type Flags = unsafe extern "C" fn(u64, *mut u32) -> i32;
