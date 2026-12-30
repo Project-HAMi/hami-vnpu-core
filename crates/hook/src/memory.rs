@@ -216,27 +216,21 @@ pub(crate) fn allocate_physical(
 }
 
 impl Allocator {
-    fn settlement(
-        self,
-        pointer: u64,
-        size: u64,
-    ) -> (AclCharge, impl FnOnce(&SchedulerClient) -> u64) {
+    fn settlement(self, pointer: u64, size: u64) -> (AclCharge, impl FnOnce() -> u64) {
         let charge = match self {
             Self::Acl(acl) => (acl.charge)(pointer, size, acl.padded),
             Self::Runtime(_) => runtime_charge(pointer, size),
             Self::Physical => unreachable!("physical allocations settle at reservation size"),
         };
-        let release = move |owner: &SchedulerClient| {
-            release_hbm(
-                pointer,
-                AllocationKind::Virtual,
-                Release::Compensating(owner),
-                || match self {
-                    Self::Acl(acl) => (acl.free)(pointer as *mut c_void) as u64,
-                    Self::Runtime(free) => free(pointer),
-                    Self::Physical => unreachable!(),
-                },
-            )
+        let release = move || {
+            let Some((_call, _)) = LifetimeCall::free(AllocationKind::Virtual, pointer) else {
+                return RT_ERROR_MEMORY_ALLOCATION;
+            };
+            match self {
+                Self::Acl(acl) => (acl.free)(pointer as *mut c_void) as u64,
+                Self::Runtime(free) => free(pointer),
+                Self::Physical => unreachable!(),
+            }
         };
         (charge, release)
     }
@@ -303,10 +297,10 @@ fn allocate(
         Err(result)
     };
     let (origin, backend) = match (lender, allocator) {
-        (Some(acl), Allocator::Runtime(_)) => {
-            (AllocationOrigin::NestedRuntime, Allocator::Acl(acl))
+        (Some(acl), Allocator::Runtime(_)) if transaction.partially_reserved() => {
+            (AllocationOrigin::Delegate, Allocator::Acl(acl))
         }
-        (Some(_), _) => (AllocationOrigin::NestedAcl, allocator),
+        (Some(_), _) => (AllocationOrigin::Delegate, allocator),
         (None, _) => (AllocationOrigin::Direct, allocator),
     };
     let settlement =
@@ -523,32 +517,13 @@ pub(crate) fn free_with_accounting(
     kind: AllocationKind,
     native: impl FnOnce() -> u64,
 ) -> u64 {
-    release_hbm(handle, kind, Release::Ordinary, native)
-}
-
-enum Release<'a> {
-    Ordinary,
-    Compensating(&'a SchedulerClient),
-}
-
-fn release_hbm(
-    handle: u64,
-    kind: AllocationKind,
-    release: Release<'_>,
-    native: impl FnOnce() -> u64,
-) -> u64 {
     let Some((_call, alias)) = LifetimeCall::free(kind, handle) else {
         return RT_ERROR_MEMORY_ALLOCATION;
     };
-    let ticket = match release {
-        Release::Ordinary if alias => None,
-        Release::Ordinary => crate::claim_hbm_free(handle, kind),
-        Release::Compensating(owner) => {
-            let Some(ticket) = owner.claim_hbm_free(handle, kind) else {
-                return RT_ERROR_MEMORY_ALLOCATION;
-            };
-            Some(ticket)
-        }
+    let ticket = if alias {
+        None
+    } else {
+        crate::claim_hbm_free(handle, kind)
     };
     let result = native();
     if let Some(ticket) = ticket {

@@ -313,6 +313,7 @@ pub enum AllocationKind {
 /// CANN exposes 4 KiB device chunks within shared 2 MiB driver mappings.
 const DEVICE_MAP_SIZE: u64 = 2 * 1024 * 1024;
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum AclCharge {
     Bytes(u64),
     DeviceChunks(u64),
@@ -320,8 +321,12 @@ pub enum AclCharge {
 
 enum Reservation {
     Pending(u64),
-    Published { partial: bool },
-    Cancelled,
+    Published {
+        handle: u64,
+        record: Arc<HbmAllocationRecord>,
+    },
+    RolledBack,
+    Settled,
 }
 
 /// The caller may lend a pending reservation to one matching virtual allocation.
@@ -337,8 +342,7 @@ pub struct HbmTransaction<'a> {
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub enum AllocationOrigin {
     Direct,
-    NestedAcl,
-    NestedRuntime,
+    Delegate,
 }
 
 pub enum SettlementError {
@@ -356,9 +360,13 @@ impl HbmTransaction<'_> {
             && matches!(self.reservation, Reservation::Pending(_))
     }
 
-    /// A failed delegate returns the pending reservation for retry. A failed
-    /// owner refunds it. Publication transfers the charge to the live record.
-    pub fn finish<F: FnOnce(&SchedulerClient) -> u64>(
+    pub fn partially_reserved(&self) -> bool {
+        matches!(self.reservation, Reservation::Pending(bytes) if bytes < self.requested)
+    }
+
+    /// A failed delegate leaves the reservation available for retry. Successful
+    /// publication transfers it to a particular allocation, even across address reuse.
+    pub fn finish<F: FnOnce() -> u64>(
         &mut self,
         origin: AllocationOrigin,
         native: Result<u64, u64>,
@@ -369,12 +377,10 @@ impl HbmTransaction<'_> {
             Err(rc) => {
                 match self.reservation {
                     Reservation::Pending(bytes) if origin == AllocationOrigin::Direct => {
-                        self.client.post_alloc_hbm_kind(0, bytes, rc, self.kind);
-                        self.reservation = Reservation::Cancelled;
+                        self.client.refund_hbm(bytes);
+                        self.reservation = Reservation::Settled;
                     }
-                    Reservation::Published { partial: true }
-                        if rc == RT_ERROR_MEMORY_ALLOCATION =>
-                    {
+                    Reservation::RolledBack if rc == RT_ERROR_MEMORY_ALLOCATION => {
                         return Err(SettlementError::OverQuota);
                     }
                     _ => {}
@@ -382,41 +388,54 @@ impl HbmTransaction<'_> {
                 return Err(SettlementError::Native(rc));
             }
         };
-        let booked = match self.reservation {
-            Reservation::Cancelled => return Err(SettlementError::OverQuota),
-            Reservation::Pending(bytes) => {
-                self.client
-                    .post_alloc_hbm_kind(handle, bytes, RT_ERROR_NONE, self.kind);
-                self.reservation = Reservation::Published {
-                    partial: bytes < self.requested,
-                };
-                bytes
+
+        let (record, booked) = match &self.reservation {
+            Reservation::Settled => return Err(SettlementError::OverQuota),
+            Reservation::Pending(bytes) => (
+                self.client.publish_hbm(handle, *bytes, self.kind),
+                Some(*bytes),
+            ),
+            Reservation::Published { .. } | Reservation::RolledBack
+                if !self.client.owns_hbm_handle(handle) =>
+            {
+                (self.client.publish_hbm(handle, 0, self.kind), Some(0))
             }
-            Reservation::Published { .. } if !self.client.owns_hbm_handle(handle) => {
-                self.client
-                    .post_alloc_hbm_kind(handle, 0, RT_ERROR_NONE, self.kind);
-                0
-            }
-            Reservation::Published { partial: true } => return Ok(()),
-            Reservation::Published { partial: false } => self.requested,
+            Reservation::Published {
+                handle: previous,
+                record,
+            } if *previous == handle => (record.clone(), None),
+            // An independent sibling already settled this result.
+            Reservation::Published { .. } | Reservation::RolledBack => return Ok(()),
         };
-        if self.kind == AllocationKind::Physical
-            || (origin == AllocationOrigin::NestedRuntime && booked == self.requested)
-        {
+        self.reservation = match origin {
+            AllocationOrigin::Delegate => Reservation::Published {
+                handle,
+                record: record.clone(),
+            },
+            AllocationOrigin::Direct => Reservation::Settled,
+        };
+        if self.kind == AllocationKind::Physical {
             return Ok(());
         }
         let (charge, release) = prepare(handle);
-        if matches!(charge, AclCharge::Bytes(n) if n == booked)
-            || self.client.adjust_acl_hbm(handle, charge)
+        if matches!(charge, AclCharge::Bytes(n) if Some(n) == booked)
+            || self.client.adjust_record(handle, charge, Some(&record))
         {
             return Ok(());
         }
-        let result = release(self.client);
-        Err(if result == RT_ERROR_NONE {
-            SettlementError::OverQuota
-        } else {
-            SettlementError::ReleaseFailed
-        })
+        let Some(ticket) = self
+            .client
+            .claim_free_record(handle, self.kind, Some(&record))
+        else {
+            return Err(SettlementError::ReleaseFailed);
+        };
+        let result = release();
+        ticket.finish(result);
+        if result != RT_ERROR_NONE {
+            return Err(SettlementError::ReleaseFailed);
+        }
+        self.reservation = Reservation::RolledBack;
+        Err(SettlementError::OverQuota)
     }
 }
 
@@ -455,15 +474,11 @@ impl DeviceMappings {
 }
 
 /// Private backing identity. Retained physical handles share one byte charge.
-#[derive(Debug)]
-struct HbmAllocationRecord {
-    size: u64,
-    device_chunks: bool,
-    state: Mutex<HbmAllocationState>,
-}
+type HbmAllocationRecord = Mutex<HbmAllocationState>;
 
 #[derive(Debug)]
 struct HbmAllocationState {
+    charge: AclCharge,
     live_refs: u64,
     pending_free: u64,
     pending_retain: u64,
@@ -488,7 +503,7 @@ impl HbmFreeTicket {
             return;
         }
         let mut map = self.client.inner.hbm_handle_map.lock().unwrap();
-        let mut state = self.record.state.lock().unwrap();
+        let mut state = self.record.lock().unwrap();
         state.pending_free -= 1;
         if result == RT_ERROR_NONE {
             state.live_refs -= 1;
@@ -503,8 +518,8 @@ impl HbmFreeTicket {
                     // A valid native failure cannot have freed this backing
                     // for reuse. Never overwrite a newer allocation's record.
                     warn!(
-                        "[Limiter] failed free of {:?} handle 0x{:x} conflicts with a newer allocation; original {} bytes remain charged",
-                        self.kind, self.handle, self.record.size
+                        "[Limiter] failed free of {:?} handle 0x{:x} conflicts with a newer allocation; original charge {:?} retained",
+                        self.kind, self.handle, state.charge
                     );
                 }
                 _ => {}
@@ -516,18 +531,19 @@ impl HbmFreeTicket {
         }
         let refund =
             retire_hbm_record(&mut map, (self.kind, self.handle), &self.record, &mut state);
+        let charge = state.charge;
         drop(state);
         drop(map);
         if refund {
-            let size = if self.record.device_chunks {
-                self.client
+            let size = match charge {
+                AclCharge::DeviceChunks(size) => self
+                    .client
                     .inner
                     .device_mappings
                     .lock()
                     .unwrap()
-                    .release(self.handle, self.record.size)
-            } else {
-                self.record.size
+                    .release(self.handle, size),
+                AclCharge::Bytes(size) => size,
             };
             self.client.refund_hbm(size);
         }
@@ -614,7 +630,7 @@ pub fn prepare_hbm_retain(clients: impl FnOnce() -> Vec<SchedulerClient>) -> Hbm
             if kind != AllocationKind::Physical {
                 continue;
             }
-            let mut state = record.state.lock().unwrap();
+            let mut state = record.lock().unwrap();
             if !state.refunded {
                 state.pending_retain += 1;
                 records.push(ScopedHbmRecord {
@@ -651,7 +667,7 @@ impl HbmRetainTicket {
         } in records
         {
             let mut map = client.inner.hbm_handle_map.lock().unwrap();
-            let mut state = record.state.lock().unwrap();
+            let mut state = record.lock().unwrap();
             if retained_handle == Some(handle)
                 && map
                     .get(&(AllocationKind::Physical, handle))
@@ -670,7 +686,10 @@ impl HbmRetainTicket {
                 &record,
                 &mut state,
             ) {
-                refunds.push((client.clone(), record.size));
+                let AclCharge::Bytes(size) = state.charge else {
+                    unreachable!("physical handles are charged in bytes");
+                };
+                refunds.push((client.clone(), size));
             }
         }
         drop(scopes);
@@ -1002,7 +1021,7 @@ impl SchedulerClient {
             .unwrap()
             .get(&(kind, handle))
             .is_some_and(|record| {
-                let state = record.state.lock().unwrap();
+                let state = record.lock().unwrap();
                 state.live_refs > state.pending_free
             })
     }
@@ -1770,56 +1789,76 @@ impl SchedulerClient {
         (needed < size && self.check_memory_quota(needed) == RT_ERROR_NONE).then_some(needed)
     }
 
-    /// Only the caller owns this virtual address until the ACL allocation returns.
     pub fn adjust_acl_hbm(&self, ptr: u64, charge: AclCharge) -> bool {
+        self.adjust_record(ptr, charge, None)
+    }
+
+    fn adjust_record(
+        &self,
+        ptr: u64,
+        charge: AclCharge,
+        expected: Option<&Arc<HbmAllocationRecord>>,
+    ) -> bool {
         if self.inner.owner_pid != std::process::id() {
             return true;
         }
-        let mut map = self.inner.hbm_handle_map.lock().unwrap();
-        let Some(record) = map
-            .get_mut(&(AllocationKind::Virtual, ptr))
-            .and_then(Arc::get_mut)
-        else {
-            return false;
+        let map = self.inner.hbm_handle_map.lock().unwrap();
+        let Some(record) = map.get(&(AllocationKind::Virtual, ptr)) else {
+            return expected.is_some();
         };
-        if record.device_chunks {
+        if expected.is_some_and(|old| !Arc::ptr_eq(record, old)) {
             return true;
         }
-        let reserved = record.size;
-        match charge {
-            AclCharge::Bytes(size) => {
+        let mut state = record.lock().unwrap();
+        let (reserved, previous, size) = match (state.charge, charge) {
+            (AclCharge::Bytes(reserved), AclCharge::Bytes(size)) => {
                 if size <= reserved {
                     return true;
                 }
                 if self.check_memory_quota(size - reserved) != RT_ERROR_NONE {
                     return false;
                 }
-                record.size = size;
+                state.charge = charge;
+                return true;
             }
-            AclCharge::DeviceChunks(size) => {
-                if size == 0 || ptr.checked_add(size - 1).is_none() {
-                    return false;
+            (AclCharge::Bytes(reserved), AclCharge::DeviceChunks(size)) => (reserved, 0, size),
+            (
+                AclCharge::DeviceChunks(previous),
+                AclCharge::DeviceChunks(size) | AclCharge::Bytes(size),
+            ) => {
+                if size <= previous {
+                    return true;
                 }
-                let mut pages = self.inner.device_mappings.lock().unwrap();
-                let range = DeviceMappings::pages(ptr, size);
-                let cost = range
-                    .clone()
-                    .filter(|p| !pages.refs.contains_key(p))
-                    .count() as u64
-                    * DEVICE_MAP_SIZE;
-                if cost > reserved && self.check_memory_quota(cost - reserved) != RT_ERROR_NONE {
-                    return false;
-                }
-                for page in range {
-                    *pages.refs.entry(page).or_default() += 1;
-                }
-                pages.live_bytes += size;
-                record.size = size;
-                record.device_chunks = true;
-                if cost < reserved {
-                    self.refund_hbm(reserved - cost);
-                }
+                (0, previous, size)
             }
+        };
+        if size == 0 || ptr.checked_add(size - 1).is_none() {
+            return false;
+        }
+        // ACL padding can extend a Runtime chunk into additional mappings.
+        // Only the newly covered suffix gains references.
+        let first = if previous == 0 {
+            ptr / DEVICE_MAP_SIZE
+        } else {
+            (ptr + (previous - 1)) / DEVICE_MAP_SIZE + 1
+        };
+        let range = first..=(ptr + (size - 1)) / DEVICE_MAP_SIZE;
+        let mut pages = self.inner.device_mappings.lock().unwrap();
+        let cost = range
+            .clone()
+            .filter(|p| !pages.refs.contains_key(p))
+            .count() as u64
+            * DEVICE_MAP_SIZE;
+        if cost > reserved && self.check_memory_quota(cost - reserved) != RT_ERROR_NONE {
+            return false;
+        }
+        for page in range {
+            *pages.refs.entry(page).or_default() += 1;
+        }
+        pages.live_bytes += size - previous;
+        state.charge = AclCharge::DeviceChunks(size);
+        if cost < reserved {
+            self.refund_hbm(reserved - cost);
         }
         true
     }
@@ -1833,37 +1872,38 @@ impl SchedulerClient {
             return;
         }
         if rts_return == RT_ERROR_NONE {
-            // Global scope -> card map -> record is the only retain lock order.
-            // No one holds any of these guards while executing native code.
-            let mut scopes = (kind == AllocationKind::Physical).then(retain_scopes);
-            let mut map = self.inner.hbm_handle_map.lock().unwrap();
-            let pending_retain = scopes
-                .as_ref()
-                .map_or(0, |scopes| scopes.active.len() as u64);
-            let record = Arc::new(HbmAllocationRecord {
-                size,
-                device_chunks: false,
-                state: Mutex::new(HbmAllocationState {
-                    live_refs: 1,
-                    pending_free: 0,
-                    pending_retain,
-                    refunded: false,
-                }),
-            });
-            if let Some(scopes) = scopes.as_mut() {
-                for records in scopes.active.values_mut() {
-                    records.push(ScopedHbmRecord {
-                        client: self.clone(),
-                        handle: p,
-                        record: record.clone(),
-                    });
-                }
-            }
-            map.insert((kind, p), record);
-            // Reservation already charged this card's process and quota ledgers.
+            self.publish_hbm(p, size, kind);
         } else {
             self.refund_hbm(size);
         }
+    }
+
+    fn publish_hbm(&self, p: u64, size: u64, kind: AllocationKind) -> Arc<HbmAllocationRecord> {
+        // Global scope -> card map -> record is the only retain lock order.
+        // No one holds any of these guards while executing native code.
+        let mut scopes = (kind == AllocationKind::Physical).then(retain_scopes);
+        let mut map = self.inner.hbm_handle_map.lock().unwrap();
+        let pending_retain = scopes
+            .as_ref()
+            .map_or(0, |scopes| scopes.active.len() as u64);
+        let record = Arc::new(Mutex::new(HbmAllocationState {
+            charge: AclCharge::Bytes(size),
+            live_refs: 1,
+            pending_free: 0,
+            pending_retain,
+            refunded: false,
+        }));
+        if let Some(scopes) = scopes.as_mut() {
+            for records in scopes.active.values_mut() {
+                records.push(ScopedHbmRecord {
+                    client: self.clone(),
+                    handle: p,
+                    record: record.clone(),
+                });
+            }
+        }
+        map.insert((kind, p), record.clone());
+        record
     }
 
     pub fn post_free_hbm(&self, handle: u64, ret: u64) {
@@ -1874,9 +1914,21 @@ impl SchedulerClient {
     /// may reuse its numeric handle after the native free but before its caller
     /// returns; completing this ticket must not remove that newer record.
     pub fn claim_hbm_free(&self, handle: u64, kind: AllocationKind) -> Option<HbmFreeTicket> {
+        self.claim_free_record(handle, kind, None)
+    }
+
+    fn claim_free_record(
+        &self,
+        handle: u64,
+        kind: AllocationKind,
+        expected: Option<&Arc<HbmAllocationRecord>>,
+    ) -> Option<HbmFreeTicket> {
         let mut map = self.inner.hbm_handle_map.lock().unwrap();
         let record = map.get(&(kind, handle))?.clone();
-        let mut state = record.state.lock().unwrap();
+        if expected.is_some_and(|old| !Arc::ptr_eq(old, &record)) {
+            return None;
+        }
+        let mut state = record.lock().unwrap();
         if state.refunded || state.live_refs <= state.pending_free {
             return None;
         }

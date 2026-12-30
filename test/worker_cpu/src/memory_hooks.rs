@@ -809,6 +809,25 @@ mod memory_hooks {
         assert_balance(&c, 0);
     }
 
+    #[test]
+    fn acl_accounts_for_an_untracked_reuse_after_the_delegate_was_freed() {
+        let c = install(64);
+        let mut outer = std::ptr::null_mut();
+        let output = &raw mut outer;
+        let result = crate::memory::allocate_acl(output, 16, PADDED, || {
+            let mut inner = 0;
+            assert_eq!(mem_alloc(&mut inner, 16, 0), 0);
+            assert_eq!(crate::actual_hook::rtFree(inner), 0);
+            assert_balance(&c, 0);
+            unsafe { *output = inner as *mut std::ffi::c_void };
+            0
+        });
+        assert_eq!(result, 0);
+        assert_balance(&c, 48);
+        assert_eq!(crate::actual_hook::rtFree(outer as u64), 0);
+        assert_balance(&c, 0);
+    }
+
     fn expect_padded_rollback(handle: u64) {
         let mut outer = std::ptr::null_mut();
         let output = &raw mut outer;
@@ -1084,8 +1103,8 @@ mod memory_hooks {
                 .lock()
                 .unwrap()
                 .get(&(kind, new))
-                .map(|record| record.size),
-            Some(96)
+                .map(|record| record.lock().unwrap().charge),
+            Some(AclCharge::Bytes(96))
         );
         MODE.store(PLAIN, Ordering::Release);
         assert_eq!(free_kind(new, kind), 0);
@@ -1189,8 +1208,8 @@ mod memory_hooks {
                 .lock()
                 .unwrap()
                 .get(&(AllocationKind::Virtual, new))
-                .map(|record| record.size),
-            Some(96)
+                .map(|record| record.lock().unwrap().charge),
+            Some(AclCharge::Bytes(96))
         );
         assert_balance(&c, 128);
         MODE.store(PLAIN, Ordering::Release);
