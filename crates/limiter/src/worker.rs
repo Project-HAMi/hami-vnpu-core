@@ -1617,14 +1617,18 @@ impl SchedulerClient {
         if rc != 0 {
             timing.sync_tail_for_timing.store(false, Ordering::Relaxed);
             warn!("[Limiter] cannot synchronize completed timing event: {rc}");
-            return None;
+            if !sync_first {
+                return None;
+            }
         }
         let mut ms = 0.0;
         if check_rts!(unsafe { rtEventElapsedTime(&mut ms, start, tail) }) != 0 {
             return None;
         }
         let us = Self::elapsed_us(ms)?;
-        timing.sync_tail_for_timing.store(true, Ordering::Relaxed);
+        timing
+            .sync_tail_for_timing
+            .store(rc == 0, Ordering::Relaxed);
         Some(us)
     }
 
