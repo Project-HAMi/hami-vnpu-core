@@ -42,6 +42,7 @@ extern unsigned fake_releases(void);
 extern void *fake_last_acl_release(void);
 extern void fake_address(uintptr_t);
 extern void fake_page_size(uint32_t);
+extern void fake_scratch_output(void **);
 extern void fake_fail_alloc(int);
 extern void fake_fail_free(int);
 extern void fake_physical_alias(int);
@@ -278,6 +279,50 @@ static void test_shared_delegation(void *acl) {
     expect_free(3968);
 }
 
+static void test_delegated_scratch(int deny) {
+    void *direct = NULL, *scratch = NULL, *scratch2 = NULL, *outer = NULL;
+    fake_page_size(2 * MIB);
+    assert(rtMemAlloc(&direct, 3 * MIB, 0, 0, NULL) == 0);
+    expect_free(3964);
+    assert(rtFree(direct) == 0);
+
+    fake_scratch_output(&scratch);
+    assert(aclrtMallocCached(&outer, 3 * MIB, 0) == 0);
+    assert(scratch && outer && scratch != outer);
+    if (!deny) expect_free(3960);
+    assert(aclrtFree(outer) == 0);
+    if (!deny) {
+        expect_free(3964);
+        fake_scratch_output(NULL);
+        assert(rtFree(scratch) == 0);
+        expect_free(3968);
+        return;
+    }
+
+    fake_scratch_output(&scratch2);
+    fake_address(16384 * MIB);
+    assert(aclrtMallocCached(&outer, 3 * MIB, 0) == 0);
+    assert(scratch2 && outer && scratch2 != outer);
+    assert(aclrtFree(outer) == 0);
+    fake_scratch_output(NULL);
+    void *large = NULL;
+    fake_address(32768 * MIB);
+    assert(rtMemAlloc(&large, 4090 * MIB, 0, 0, NULL) == 207001 && !large);
+    assert(rtFree(scratch) == 0);
+    assert(rtFree(scratch2) == 0);
+    expect_free(3968);
+}
+
+static void test_delegated_padding_boundary(void) {
+    void *outer = NULL;
+    fake_page_size(4096);
+    fake_address(8194 * MIB - 4096);
+    assert(aclrtMallocCached(&outer, 4096, 0) == 0);
+    expect_free(3964);
+    assert(aclrtFree(outer) == 0);
+    expect_free(3968);
+}
+
 static void test_shared_span(int gap) {
     void *other, *first, *last = NULL, *middle = NULL;
     fake_page_size(2 * MIB);
@@ -503,6 +548,12 @@ int main(int argc, char **argv) {
             test_shared_pages();
         } else if (!strcmp(allocations, "shared-delegation")) {
             test_shared_delegation(NULL);
+        } else if (!strcmp(allocations, "delegated-scratch")) {
+            test_delegated_scratch(0);
+        } else if (!strcmp(allocations, "delegated-scratch-quota")) {
+            test_delegated_scratch(1);
+        } else if (!strcmp(allocations, "delegated-padding-boundary")) {
+            test_delegated_padding_boundary();
         } else if (!strcmp(allocations, "shared-span") || !strcmp(allocations, "shared-gap")) {
             test_shared_span(!strcmp(allocations, "shared-gap"));
         } else if (!strcmp(allocations, "no-padding")) {

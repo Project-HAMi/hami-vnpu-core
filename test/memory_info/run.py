@@ -116,7 +116,8 @@ def main():
         for mode in ("rts", "pages", "shared", "dvpp", "sync-free", "physical-free"):
             name = "runtime-" + mode
             case(name, 1, 0, 0, settings={"FAKE_TEST_ALLOCATIONS": name, "FAKE_USED_MB": "0"})
-        for mode in ("pages", "shared-pages", "shared-delegation", "shared-span", "shared-gap", "no-padding"):
+        for mode in ("pages", "shared-pages", "shared-delegation", "shared-span", "shared-gap", "no-padding",
+                     "delegated-scratch", "delegated-scratch-quota", "delegated-padding-boundary"):
             case("acl-" + mode, 1, 0, 0, settings={"FAKE_TEST_ALLOCATIONS": mode, "FAKE_USED_MB": "0"})
         for order in ("linked-first", "handle-first", "rollback-first"):
             case("acl-" + order, 1, 0, 0, settings={"FAKE_ACL_HANDLE": order, "FAKE_USED_MB": "0"})
