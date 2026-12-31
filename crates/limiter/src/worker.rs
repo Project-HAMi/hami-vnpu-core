@@ -357,7 +357,21 @@ impl HbmTransaction<'_> {
             && self.kind == kind
             && std::ptr::eq(self.client, client)
             && self.requested == size
-            && matches!(self.reservation, Reservation::Pending(_))
+            && matches!(
+                self.reservation,
+                Reservation::Pending(_) | Reservation::RolledBack
+            )
+    }
+
+    pub fn reserve_for_retry(&mut self) -> bool {
+        if matches!(self.reservation, Reservation::RolledBack) {
+            // The compensating free refunded the previous attempt's charge.
+            let Some(retry) = self.client.begin_hbm(self.requested, self.kind) else {
+                return false;
+            };
+            self.reservation = retry.reservation;
+        }
+        true
     }
 
     pub fn partially_reserved(&self) -> bool {
@@ -389,23 +403,11 @@ impl HbmTransaction<'_> {
             }
         };
 
-        let (record, booked) = match &self.reservation {
-            Reservation::Settled => return Err(SettlementError::OverQuota),
-            Reservation::Pending(bytes) => (
-                self.client.publish_hbm(handle, *bytes, self.kind),
-                Some(*bytes),
-            ),
-            Reservation::Published { .. } | Reservation::RolledBack
-                if !self.client.owns_hbm_handle(handle) =>
-            {
-                (self.client.publish_hbm(handle, 0, self.kind), Some(0))
-            }
-            Reservation::Published {
-                handle: previous,
-                record,
-            } if *previous == handle => (record.clone(), None),
-            // An independent sibling already settled this result.
-            Reservation::Published { .. } | Reservation::RolledBack => return Ok(()),
+        if matches!(self.reservation, Reservation::Settled) {
+            return Err(SettlementError::OverQuota);
+        }
+        let Some((record, booked)) = self.resolve_record(handle) else {
+            return Ok(());
         };
         self.reservation = match origin {
             AllocationOrigin::Delegate => Reservation::Published {
@@ -423,9 +425,38 @@ impl HbmTransaction<'_> {
         {
             return Ok(());
         }
+        self.rollback(handle, &record, release)
+    }
+
+    fn resolve_record(&self, handle: u64) -> Option<(Arc<HbmAllocationRecord>, Option<u64>)> {
+        match &self.reservation {
+            Reservation::Pending(bytes) => Some((
+                self.client.publish_hbm(handle, *bytes, self.kind),
+                Some(*bytes),
+            )),
+            Reservation::Published { .. } | Reservation::RolledBack
+                if !self.client.owns_hbm_handle(handle) =>
+            {
+                Some((self.client.publish_hbm(handle, 0, self.kind), Some(0)))
+            }
+            Reservation::Published {
+                handle: previous,
+                record,
+            } if *previous == handle => Some((record.clone(), None)),
+            // An independent sibling already settled this result.
+            Reservation::Published { .. } | Reservation::RolledBack | Reservation::Settled => None,
+        }
+    }
+
+    fn rollback(
+        &mut self,
+        handle: u64,
+        record: &Arc<HbmAllocationRecord>,
+        release: impl FnOnce() -> u64,
+    ) -> Result<(), SettlementError> {
         let Some(ticket) = self
             .client
-            .claim_free_record(handle, self.kind, Some(&record))
+            .claim_free_record(handle, self.kind, Some(record))
         else {
             return Err(SettlementError::ReleaseFailed);
         };

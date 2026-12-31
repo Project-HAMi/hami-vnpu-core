@@ -267,7 +267,13 @@ fn allocate(
     let mut parent = ACL_TRANSACTION.take();
     let (mut transaction, lender) = match parent.take_if(|(tx, _)| tx.can_lend(client, size, kind))
     {
-        Some((tx, acl)) => (tx, Some(acl)),
+        Some((mut tx, acl)) => {
+            if !tx.reserve_for_retry() {
+                ACL_TRANSACTION.set(Some((tx, acl)));
+                return RT_ERROR_MEMORY_ALLOCATION;
+            }
+            (tx, Some(acl))
+        }
         None => {
             let Some(tx) = client.begin_hbm(size, kind) else {
                 ACL_TRANSACTION.set(parent);
