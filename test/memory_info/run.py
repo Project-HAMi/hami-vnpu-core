@@ -8,8 +8,14 @@ import os
 from pathlib import Path
 import platform
 import shutil
+import struct
 import subprocess
 import tempfile
+
+
+def probe_hbm_used(work):
+    first_slot_hbm_used = 1088
+    return struct.unpack_from("=Q", (work / "local.device-7").read_bytes(), first_slot_hbm_used)[0]
 
 
 def main():
@@ -38,7 +44,7 @@ def main():
         count = 0
 
         def case(name, kind, free, total, result=0, settings=None, configured=True,
-                 device_queries=1, null_output=0):
+                 device_queries=1, null_output=0, fatal_used=None):
             nonlocal count
             if args.case and name not in remaining:
                 return
@@ -55,10 +61,18 @@ def main():
                                   str(total), str(device_queries), str(null_output)],
                                  env=env, text=True, capture_output=True, timeout=15)
             count += 1
-            if run.returncode:
+            if fatal_used is not None:
+                used = probe_hbm_used(work)
+                releases = [line for line in run.stderr.splitlines() if line.startswith("fake aclrtFree ")]
+                if (run.returncode != 78 or "cannot release over-quota allocation" not in run.stderr
+                        or releases != ["fake aclrtFree address=0x200000000 count=1 rc=123"]
+                        or used != fatal_used):
+                    failures.append((name, run.returncode, run.stderr, used))
+                    return
+            elif run.returncode:
                 failures.append((name, run.returncode, run.stderr))
-            else:
-                print("PASS " + name, flush=True)
+                return
+            print("PASS " + name, flush=True)
 
         case("aggregate-quota", 1, 2944 * mib, 4096 * mib)
         case("nonaggregate-pool-over-quota", 2, 2944 * mib, 4096 * mib)
@@ -103,10 +117,19 @@ def main():
         for mode in ("rts", "pages", "shared", "dvpp", "sync-free", "physical-free"):
             name = "runtime-" + mode
             case(name, 1, 0, 0, settings={"FAKE_TEST_ALLOCATIONS": name, "FAKE_USED_MB": "0"})
-        for mode in ("pages", "shared-pages", "shared-delegation", "shared-span", "shared-gap", "no-padding"):
+        for mode in ("pages", "shared-pages", "shared-delegation", "shared-span", "shared-gap", "no-padding",
+                     "delegated-scratch", "delegated-scratch-quota", "delegated-padding-boundary"):
             case("acl-" + mode, 1, 0, 0, settings={"FAKE_TEST_ALLOCATIONS": mode, "FAKE_USED_MB": "0"})
+        case("acl-delegated-outer-failure", 1, 0, 0,
+             settings={"FAKE_TEST_ALLOCATIONS": "delegated-scratch", "FAKE_OUTER_FAILURE": "1", "FAKE_USED_MB": "0"})
+        case("acl-delegated-rollback-retry", 1, 0, 0,
+             settings={"FAKE_TEST_ALLOCATIONS": "delegated-rollback-retry",
+                       "NPU_MEMORY_LIMIT_MB": "2", "FAKE_USED_MB": "0"})
         for order in ("linked-first", "handle-first", "rollback-first"):
             case("acl-" + order, 1, 0, 0, settings={"FAKE_ACL_HANDLE": order, "FAKE_USED_MB": "0"})
+        case("acl-rollback-fail", 1, 0, 0,
+             settings={"FAKE_ACL_HANDLE": "rollback-fail", "FAKE_USED_MB": "0", "FAKE_FREE_MARKER": "1"},
+             fatal_used=4096 * mib)
         if remaining:
             parser.error("unknown cases: " + ", ".join(sorted(remaining)))
         if failures:

@@ -64,6 +64,7 @@ int aclrtGetMemInfo(int kind, size_t *free, size_t *total) {
 
 static unsigned allocations;
 static unsigned releases;
+static void *last_acl_release;
 static uint32_t page_size;
 static uintptr_t next_address;
 static int next_alloc_error, next_free_error, physical_alias;
@@ -75,6 +76,8 @@ static void **scratch_output;
 unsigned fake_allocations(void) { return allocations; }
 void fake_address(uintptr_t addr) { next_address = addr; }
 unsigned fake_releases(void) { return releases; }
+void *fake_last_acl_release(void) { return last_acl_release; }
+void *fake_separate_output(void) { return &scratch_output; }
 void fake_page_size(uint32_t size) { page_size = size; }
 void fake_runtime_alias(int enabled) { runtime_alias = enabled; }
 unsigned fake_runtime_calls(enum fake_runtime_path path) { return runtime_calls[path]; }
@@ -177,9 +180,15 @@ uint64_t rtDvppMalloc(void **output, uint64_t size, uint16_t module) {
 int aclrtMallocCached(void **output, size_t size, int policy) {
     void *tmp = NULL;
     int result = (int)rtMemAlloc((uintptr_t)&tmp, size, (uint32_t)policy, 0, 0);
+    const char *mode = getenv("FAKE_TEST_ALLOCATIONS");
+    if (result == 207001 && mode && !strcmp(mode, "delegated-rollback-retry")) {
+        next_address = 8196 * MIB;
+        result = (int)rtMemAlloc((uintptr_t)&tmp, size, (uint32_t)policy, 0, 0);
+    }
     if (result) return result;
     if (scratch_output) {
         *scratch_output = tmp;
+        if (getenv("FAKE_OUTER_FAILURE")) return 37;
         *output = &scratch_output;
     } else {
         *output = tmp;
@@ -196,8 +205,11 @@ int aclrtMallocForTaskScheduler(void **output, size_t size, int policy, void *co
 }
 
 int aclrtFree(void *address) {
-    (void)address;
-    return release();
+    last_acl_release = address;
+    int result = release();
+    if (getenv("FAKE_FREE_MARKER"))
+        fprintf(stderr, "fake aclrtFree address=%p count=%u rc=%d\n", address, releases, result);
+    return result;
 }
 
 uint64_t rtFree(uint64_t address) {

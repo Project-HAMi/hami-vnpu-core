@@ -258,6 +258,67 @@ mod memory_hooks {
         );
     }
 
+    #[test]
+    fn quota_ledger_matches_alloc_free_and_failure_sequences() {
+        const LIMIT: u64 = 20;
+        const SIZE: u64 = 7;
+        let c = install(LIMIT);
+        for sequence in 0..4u32.pow(6) {
+            let mut live = Vec::new();
+            let mut actions = sequence;
+            for step in 0..6 {
+                let action = actions % 4;
+                actions /= 4;
+                if action == 2 {
+                    if let Some(handle) = live.pop() {
+                        assert_eq!(crate::actual_hook::rtFree(handle), 0);
+                        assert!(!c.owns_hbm_handle(handle));
+                    }
+                } else {
+                    let size = if action == 3 { LIMIT + 1 } else { SIZE };
+                    let fits = live.len() as u64 * SIZE + size <= LIMIT;
+                    let native = if action == 1 { 29 } else { 0 };
+                    RESULT.store(native, Ordering::Release);
+                    let before = NATIVE_CALLS.load(Ordering::Acquire);
+                    let mut handle = 0;
+                    let rc = mem_alloc(&mut handle, size, 0);
+                    assert_eq!(
+                        rc,
+                        if fits {
+                            native
+                        } else {
+                            RT_ERROR_MEMORY_ALLOCATION
+                        },
+                        "sequence {sequence}, step {step}"
+                    );
+                    assert_eq!(
+                        NATIVE_CALLS.load(Ordering::Acquire),
+                        before + usize::from(fits)
+                    );
+                    if fits && native == 0 {
+                        assert_ne!(handle, 0);
+                        assert!(c.owns_hbm_handle(handle));
+                        live.push(handle);
+                    } else {
+                        assert_eq!(handle, 0);
+                    }
+                }
+                let expected = live.len() as u64 * SIZE;
+                assert_eq!(
+                    ledger_total(c.inner.shmem),
+                    Some(expected),
+                    "sequence {sequence}, step {step}"
+                );
+                assert_balance(&c, expected);
+            }
+            for handle in live {
+                assert_eq!(crate::actual_hook::rtFree(handle), 0);
+            }
+            assert_balance(&c, 0);
+            clear_calls();
+        }
+    }
+
     fn allocate_kind(output: &mut u64, size: u64, kind: AllocationKind) -> u64 {
         if kind == AllocationKind::Virtual {
             return cached(output, size);
@@ -701,17 +762,119 @@ mod memory_hooks {
         assert_balance(&c, 0);
     }
 
+    const PADDED: crate::memory::AclAllocator = crate::memory::AclAllocator {
+        charge: |_, size, _| AclCharge::Bytes(size + 32),
+        ..ACL
+    };
+
+    #[test]
+    fn full_runtime_borrow_defers_padding_until_acl_returns_the_handle() {
+        let c = install(64);
+        let mut outer = std::ptr::null_mut();
+        let output = &raw mut outer;
+        let rc = crate::memory::allocate_acl(output, 16, PADDED, || {
+            let mut inner = 0;
+            assert_eq!(mem_alloc(&mut inner, 16, 0), 0);
+            assert!(c.owns_hbm_handle(inner));
+            assert_balance(&c, 16);
+            unsafe { *output = inner as *mut std::ffi::c_void };
+            0
+        });
+        assert_eq!(rc, 0);
+        assert_balance(&c, 48);
+        assert_eq!(crate::actual_hook::rtFree(outer as u64), 0);
+        assert_balance(&c, 0);
+    }
+
+    #[test]
+    fn acl_does_not_settle_a_replacement_at_the_delegates_address() {
+        let c = install(64);
+        let mut outer = std::ptr::null_mut();
+        let output = &raw mut outer;
+        let result = crate::memory::allocate_acl(output, 48, PADDED, || {
+            let mut inner = 0;
+            assert_eq!(mem_alloc(&mut inner, 48, 0), 0);
+            assert_eq!(crate::actual_hook::rtFree(inner), 0);
+            crate::NEXT_MEMORY.store(inner, Ordering::Release);
+            let mut replacement = 0;
+            assert_eq!(mem_alloc(&mut replacement, 64, 0), 0);
+            assert_eq!(replacement, inner);
+            unsafe { *output = replacement as *mut std::ffi::c_void };
+            0
+        });
+        assert_eq!(result, 0);
+        assert_balance(&c, 64);
+        assert_eq!(FREE_CALLS.load(Ordering::Acquire), 1);
+        assert_eq!(crate::actual_hook::rtFree(outer as u64), 0);
+        assert_balance(&c, 0);
+    }
+
+    #[test]
+    fn acl_accounts_for_an_untracked_reuse_after_the_delegate_was_freed() {
+        let c = install(64);
+        let mut outer = std::ptr::null_mut();
+        let output = &raw mut outer;
+        let result = crate::memory::allocate_acl(output, 16, PADDED, || {
+            let mut inner = 0;
+            assert_eq!(mem_alloc(&mut inner, 16, 0), 0);
+            assert_eq!(crate::actual_hook::rtFree(inner), 0);
+            assert_balance(&c, 0);
+            unsafe { *output = inner as *mut std::ffi::c_void };
+            0
+        });
+        assert_eq!(result, 0);
+        assert_balance(&c, 48);
+        assert_eq!(crate::actual_hook::rtFree(outer as u64), 0);
+        assert_balance(&c, 0);
+    }
+
+    fn expect_padded_rollback(handle: u64) {
+        let mut outer = std::ptr::null_mut();
+        let output = &raw mut outer;
+        clear_calls();
+        let rc = crate::memory::allocate_acl(output, 48, PADDED, || {
+            unsafe { *output = handle as *mut std::ffi::c_void };
+            0
+        });
+        assert_eq!(rc, RT_ERROR_MEMORY_ALLOCATION as i32);
+        assert!(outer.is_null());
+        assert_eq!(FREE_CALLS.load(Ordering::Acquire), 1);
+        assert!(
+            matches!(calls().as_slice(), [Call::Native("rtFree", args, _)] if args == &[handle])
+        );
+    }
+
     #[test]
     fn acl_page_charge_respects_another_pending_reservation() {
-        let c = install(64);
-        assert_eq!(c.check_memory_quota(32), 0);
-        assert_eq!(c.check_memory_quota(32), 0);
-        c.post_alloc_hbm(0x4321, 32, 0);
-        assert!(!c.adjust_acl_hbm(0x4321, AclCharge::Bytes(48)));
-        c.post_free_hbm(0x4321, 0);
-        assert_balance(&c, 32);
-        c.post_alloc_hbm(0, 32, 207001);
+        let c = install(96);
+        let mut outer = std::ptr::null_mut();
+        let rc = crate::memory::allocate_acl(&mut outer, 32, ACL, || {
+            expect_padded_rollback(0x4321);
+            assert_balance(&c, 32);
+            37
+        });
+        assert_eq!(rc, 37);
         assert_balance(&c, 0);
+    }
+
+    #[test]
+    fn acl_rollback_does_not_refund_the_same_address_on_another_card() {
+        let first = install(64);
+        let second = memory_client(64, 1);
+        crate::DEVICE_ONE.set(second.clone()).unwrap();
+        let mut handle = 0;
+        assert_eq!(mem_alloc(&mut handle, 16, 0), 0);
+
+        unsafe { crate::externed_api::rtSetDevice(1) };
+        expect_padded_rollback(handle);
+        assert_balance(&second, 0);
+        assert!(!second.owns_hbm_handle(handle));
+        assert_balance(&first, 16);
+        assert!(first.owns_hbm_handle(handle));
+
+        unsafe { crate::externed_api::rtSetDevice(0) };
+        assert_eq!(crate::actual_hook::rtFree(handle), 0);
+        assert_balance(&first, 0);
     }
 
     #[test]
@@ -744,6 +907,49 @@ mod memory_hooks {
     }
 
     #[test]
+    fn fork_child_cannot_borrow_a_pending_acl_reservation() {
+        let c = install(48);
+        let mut outer = std::ptr::null_mut();
+        let result = crate::memory::allocate_acl(&mut outer, 48, ACL, || {
+            let pid = unsafe { libc::fork() };
+            assert!(pid >= 0);
+            if pid == 0 {
+                let mut nested = 0;
+                let denied = mem_alloc(&mut nested, 48, 0) == RT_ERROR_MEMORY_ALLOCATION;
+                unsafe { libc::_exit(if denied && nested == 0 { 0 } else { 1 }) }
+            }
+            let mut status = -1;
+            assert_eq!(unsafe { libc::waitpid(pid, &mut status, 0) }, pid);
+            assert_eq!(status, 0);
+            assert_balance(&c, 48);
+            37
+        });
+        assert_eq!(result, 37);
+        assert_balance(&c, 0);
+    }
+
+    #[test]
+    fn acl_refunds_only_its_own_reservation_when_both_attempts_fail() {
+        let c = install(64);
+        let mut live = 0;
+        assert_eq!(mem_alloc(&mut live, 16, 0), 0);
+        let mut outer = std::ptr::null_mut();
+        let result = crate::memory::allocate_acl(&mut outer, 48, ACL, || {
+            let mut nested = 0;
+            RESULT.store(29, Ordering::Release);
+            assert_eq!(mem_alloc(&mut nested, 48, 0), 29);
+            assert_balance(&c, 64);
+            37
+        });
+        assert_eq!(result, 37);
+        assert_balance(&c, 16);
+        assert!(c.owns_hbm_handle(live));
+        assert_eq!(FREE_CALLS.load(Ordering::Acquire), 0);
+        assert_eq!(crate::actual_hook::rtFree(live), 0);
+        assert_balance(&c, 0);
+    }
+
+    #[test]
     fn acl_retry_keeps_the_reservation_and_outer_failure_preserves_the_live_handle() {
         let c = install(64);
         let mut outer = std::ptr::null_mut();
@@ -754,12 +960,38 @@ mod memory_hooks {
             assert_balance(&c, 48);
             RESULT.store(0, Ordering::Release);
             assert_eq!(mem_alloc(&mut nested, 48, 0), 0);
+            assert!(c.owns_hbm_handle(nested));
+            let mut second = 0;
+            assert_eq!(mem_alloc(&mut second, 48, 0), RT_ERROR_MEMORY_ALLOCATION);
+            assert_eq!(NATIVE_CALLS.load(Ordering::Acquire), 2);
             37
         });
         assert_eq!(result, 37);
         assert!(outer.is_null());
         assert_balance(&c, 48);
         assert_eq!(crate::actual_hook::rtFree(nested), 0);
+        assert_balance(&c, 0);
+    }
+
+    #[test]
+    fn acl_shared_output_is_published_only_after_native_returns() {
+        let c = install(48);
+        let mut outer = std::ptr::null_mut();
+        let output = &raw mut outer;
+        let result = crate::memory::allocate_acl(output, 48, ACL, || {
+            assert_eq!(
+                crate::actual_hook::rtMemAlloc(output as u64, 48, 2, 0, 0),
+                0
+            );
+            assert!(!c.owns_hbm_handle(unsafe { *output } as u64));
+            assert_balance(&c, 48);
+            0
+        });
+        assert_eq!(result, 0);
+        assert_eq!(NATIVE_CALLS.load(Ordering::Acquire), 1);
+        assert!(c.owns_hbm_handle(outer as u64));
+        assert_balance(&c, 48);
+        assert_eq!(crate::actual_hook::rtFree(outer as u64), 0);
         assert_balance(&c, 0);
     }
 
@@ -871,8 +1103,8 @@ mod memory_hooks {
                 .lock()
                 .unwrap()
                 .get(&(kind, new))
-                .map(|record| record.size),
-            Some(96)
+                .map(|record| record.lock().unwrap().charge),
+            Some(AclCharge::Bytes(96))
         );
         MODE.store(PLAIN, Ordering::Release);
         assert_eq!(free_kind(new, kind), 0);
@@ -976,8 +1208,8 @@ mod memory_hooks {
                 .lock()
                 .unwrap()
                 .get(&(AllocationKind::Virtual, new))
-                .map(|record| record.size),
-            Some(96)
+                .map(|record| record.lock().unwrap().charge),
+            Some(AclCharge::Bytes(96))
         );
         assert_balance(&c, 128);
         MODE.store(PLAIN, Ordering::Release);
