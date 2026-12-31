@@ -348,6 +348,28 @@ static void test_delegated_padding_boundary(void) {
     expect_free(3968);
 }
 
+static void test_delegated_rollback_retry(void) {
+    fake_page_size(4096);
+    fake_address(8193 * MIB);
+    void *outer = NULL;
+    int rc = aclrtMallocCached(&outer, 2 * MIB, 0);
+    assert(fake_runtime_calls(FAKE_RT_MEM_ALLOC) == 2);
+    if (rc != 207001) fprintf(stderr, "padded ACL retry returned %d, expected 207001\n", rc);
+    assert(rc == 207001 && !outer);
+    assert(fake_releases() == 2);
+    assert(fake_runtime_calls(FAKE_RT_FREE) == 1);
+    assert(fake_last_acl_release() == (void *)(8196 * MIB));
+
+    fake_address(8193 * MIB);
+    // Policy 6 skips ACL padding in the hook. The aligned retry fits.
+    assert(aclrtMallocCached(&outer, 2 * MIB, 6) == 0);
+    assert(outer == (void *)(8196 * MIB));
+    assert(fake_runtime_calls(FAKE_RT_MEM_ALLOC) == 4);
+    assert(fake_runtime_calls(FAKE_RT_FREE) == 2);
+    assert(fake_releases() == 3);
+    assert(aclrtFree(outer) == 0);
+}
+
 static void test_shared_span(int gap) {
     void *other, *first, *last = NULL, *middle = NULL;
     fake_page_size(2 * MIB);
@@ -579,6 +601,8 @@ int main(int argc, char **argv) {
             test_delegated_scratch(1);
         } else if (!strcmp(allocations, "delegated-padding-boundary")) {
             test_delegated_padding_boundary();
+        } else if (!strcmp(allocations, "delegated-rollback-retry")) {
+            test_delegated_rollback_retry();
         } else if (!strcmp(allocations, "shared-span") || !strcmp(allocations, "shared-gap")) {
             test_shared_span(!strcmp(allocations, "shared-gap"));
         } else if (!strcmp(allocations, "no-padding")) {

@@ -122,6 +122,9 @@ def main():
             case("acl-" + mode, 1, 0, 0, settings={"FAKE_TEST_ALLOCATIONS": mode, "FAKE_USED_MB": "0"})
         case("acl-delegated-outer-failure", 1, 0, 0,
              settings={"FAKE_TEST_ALLOCATIONS": "delegated-scratch", "FAKE_OUTER_FAILURE": "1", "FAKE_USED_MB": "0"})
+        case("acl-delegated-rollback-retry", 1, 0, 0,
+             settings={"FAKE_TEST_ALLOCATIONS": "delegated-rollback-retry",
+                       "NPU_MEMORY_LIMIT_MB": "2", "FAKE_USED_MB": "0"})
         for order in ("linked-first", "handle-first", "rollback-first"):
             case("acl-" + order, 1, 0, 0, settings={"FAKE_ACL_HANDLE": order, "FAKE_USED_MB": "0"})
         case("acl-rollback-fail", 1, 0, 0,

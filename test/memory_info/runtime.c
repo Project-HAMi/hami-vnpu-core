@@ -180,6 +180,11 @@ uint64_t rtDvppMalloc(void **output, uint64_t size, uint16_t module) {
 int aclrtMallocCached(void **output, size_t size, int policy) {
     void *tmp = NULL;
     int result = (int)rtMemAlloc((uintptr_t)&tmp, size, (uint32_t)policy, 0, 0);
+    const char *mode = getenv("FAKE_TEST_ALLOCATIONS");
+    if (result == 207001 && mode && !strcmp(mode, "delegated-rollback-retry")) {
+        next_address = 8196 * MIB;
+        result = (int)rtMemAlloc((uintptr_t)&tmp, size, (uint32_t)policy, 0, 0);
+    }
     if (result) return result;
     if (scratch_output) {
         *scratch_output = tmp;
